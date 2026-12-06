@@ -1,252 +1,161 @@
-//! Local TT for one thread, coherent atomic bucket snapshots for Lazy SMP.
-//! All shared payload accesses are SeqCst atomics. A bucket sequence brackets
-//! writes; readers accept only matching even versions. Contention is a miss,
-//! never a torn score. No unsafe code or probabilistic key/data XOR validation.
+//! Shared lock-free transposition table for one or many search threads.
+//!
+//! Each entry is two relaxed atomic words: `key ^ data` and `data`. A torn or
+//! concurrent write fails the XOR check and reads as a miss, so a score is
+//! never attributed to another position. Four 16-byte entries share one
+//! 64-byte cache line. Entries are matched by the full position key only;
+//! repetition and 50-move effects are handled by the search, as in other
+//! engines, rather than by splitting scores into history contexts.
 use super::{Bound, Entry};
 use crate::board::{Move, Piece};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering::SeqCst},
+    atomic::{AtomicU64, Ordering::Relaxed},
 };
 
+const WAYS: usize = 4;
+const VALID: u64 = 1 << 50;
+
 #[repr(C, align(64))]
+#[derive(Default)]
 struct Bucket {
-    sequence: AtomicU64,
-    words: [[AtomicU64; 3]; 4],
+    slots: [[AtomicU64; 2]; WAYS],
 }
+
 impl Bucket {
-    fn new(entries: &[Entry]) -> Self {
-        Self {
-            sequence: AtomicU64::new(0),
-            words: std::array::from_fn(|i| {
-                let packed = pack(entries[i]).unwrap_or([0; 3]);
-                std::array::from_fn(|j| AtomicU64::new(packed[j]))
-            }),
+    fn load(&self, way: usize) -> Entry {
+        let check = self.slots[way][0].load(Relaxed);
+        let data = self.slots[way][1].load(Relaxed);
+        unpack(check ^ data, data)
+    }
+
+    fn store(&self, way: usize, entry: Entry) {
+        if let Some(data) = pack(entry) {
+            self.slots[way][1].store(data, Relaxed);
+            self.slots[way][0].store(entry.key ^ data, Relaxed);
         }
     }
-    fn snapshot(&self) -> Option<[Entry; 4]> {
-        let before = self.sequence.load(SeqCst);
-        if before & 1 != 0 {
-            return None;
-        }
-        let entries =
-            std::array::from_fn(|i| unpack(self.words[i].each_ref().map(|word| word.load(SeqCst))));
-        (self.sequence.load(SeqCst) == before).then_some(entries)
-    }
-    fn write(&self, new: Entry) -> bool {
-        let Some(packed) = pack(new) else {
-            return false;
-        };
-        let version = self.sequence.load(SeqCst);
-        if version & 1 != 0
-            || self
-                .sequence
-                .compare_exchange(version, version.wrapping_add(1), SeqCst, SeqCst)
-                .is_err()
-        {
-            return false;
-        }
-        // Exclusive writer owns this bucket. No panicking/caller code in this region.
-        let mut entries: [Entry; 4] =
-            std::array::from_fn(|i| unpack(self.words[i].each_ref().map(|word| word.load(SeqCst))));
-        let (index, replaced) = replacement(&mut entries, new);
-        if let Some(index) = index {
-            // Replacement may preserve a deeper payload, a move or a PV tag.
-            let final_words = pack(entries[index]).unwrap_or(packed);
-            for (word, value) in self.words[index].iter().zip(final_words) {
-                word.store(value, SeqCst);
-            }
-        }
-        self.sequence.store(version.wrapping_add(2), SeqCst);
-        replaced
-    }
+
     fn clear(&self) {
-        // Only called while every search worker is joined.
-        self.sequence.fetch_add(1, SeqCst);
-        for words in &self.words {
-            for word in words {
-                word.store(0, SeqCst);
-            }
+        for word in self.slots.iter().flatten() {
+            word.store(0, Relaxed);
         }
-        self.sequence.fetch_add(1, SeqCst);
     }
 }
-enum Storage {
-    Local(Vec<Entry>),
-    Shared(Arc<[Bucket]>),
-}
+
 pub(super) struct Table {
-    storage: Storage,
+    buckets: Arc<[Bucket]>,
     mask: usize,
 }
+
 pub(super) struct Probe {
     pub entry: Option<Entry>,
-    pub best: Option<Move>,
-    pub key_hit: bool,
+    /// The key was absent and all four ways held other positions.
     pub collision: bool,
 }
+
 impl Table {
     pub fn new(bytes: usize) -> Self {
-        let available = (bytes / (4 * std::mem::size_of::<Entry>())).max(1);
+        let available = (bytes / std::mem::size_of::<Bucket>()).max(1);
         let buckets = 1usize << (usize::BITS - 1 - available.leading_zeros());
         Self {
-            storage: Storage::Local(vec![Entry::default(); buckets * 4]),
+            buckets: (0..buckets).map(|_| Bucket::default()).collect(),
             mask: buckets - 1,
         }
     }
-    pub fn shared_clone(&mut self) -> Self {
-        if let Storage::Local(entries) = &self.storage {
-            let buckets: Arc<[Bucket]> = entries.chunks_exact(4).map(Bucket::new).collect();
-            self.storage = Storage::Shared(buckets);
-        }
-        let Storage::Shared(buckets) = &self.storage else {
-            unreachable!()
-        };
+
+    /// Another handle to the same storage, for a Lazy SMP helper.
+    pub fn shared_clone(&self) -> Self {
         Self {
-            storage: Storage::Shared(Arc::clone(buckets)),
+            buckets: Arc::clone(&self.buckets),
             mask: self.mask,
         }
     }
-    pub fn make_local(&mut self) {
-        if let Storage::Shared(buckets) = &self.storage {
-            self.storage = Storage::Local(
-                buckets
-                    .iter()
-                    .flat_map(|b| b.snapshot().unwrap_or_default())
-                    .collect(),
-            );
+
+    pub fn clear(&self) {
+        self.buckets.iter().for_each(Bucket::clear);
+    }
+
+    pub fn probe(&self, key: u64) -> Probe {
+        let bucket = &self.buckets[key as usize & self.mask];
+        let mut full = true;
+        for way in 0..WAYS {
+            let entry = bucket.load(way);
+            if entry.valid && entry.key == key {
+                return Probe {
+                    entry: Some(entry),
+                    collision: false,
+                };
+            }
+            full &= entry.valid;
+        }
+        Probe {
+            entry: None,
+            collision: full,
         }
     }
-    pub fn clear(&mut self) {
-        match &mut self.storage {
-            Storage::Local(entries) => entries.fill(Entry::default()),
-            Storage::Shared(buckets) => buckets.iter().for_each(Bucket::clear),
+
+    /// Returns true when a valid entry of another position was evicted.
+    pub fn write(&self, mut new: Entry) -> bool {
+        if pack(new).is_none() {
+            return false;
         }
-    }
-    pub fn probe(&self, key: u64, context: u64, halfmove: u16, extensions: u8) -> Probe {
-        let index = key as usize & self.mask;
-        match &self.storage {
-            Storage::Local(entries) => probe(
-                &entries[index * 4..index * 4 + 4],
-                key,
-                context,
-                halfmove,
-                extensions,
-            ),
-            Storage::Shared(buckets) => probe(
-                &buckets[index].snapshot().unwrap_or_default(),
-                key,
-                context,
-                halfmove,
-                extensions,
-            ),
+        let bucket = &self.buckets[new.key as usize & self.mask];
+        let entries: [Entry; WAYS] = std::array::from_fn(|way| bucket.load(way));
+        if let Some(way) = entries
+            .iter()
+            .position(|old| old.valid && old.key == new.key)
+        {
+            let old = entries[way];
+            if new.best.is_none() {
+                new.best = old.best;
+            }
+            // Keep a much deeper result from this search; remember PV status.
+            if old.generation == new.generation
+                && old.depth > new.depth + 3
+                && new.bound != Bound::Exact
+            {
+                if new.pv && !old.pv {
+                    bucket.store(way, Entry { pv: true, ..old });
+                }
+                return false;
+            }
+            new.pv |= old.pv;
+            bucket.store(way, new);
+            return false;
         }
+        let way = entries.iter().position(|e| !e.valid).unwrap_or_else(|| {
+            (0..WAYS)
+                .min_by_key(|&way| {
+                    let old = entries[way];
+                    i32::from(old.depth) + 4 * i32::from(old.bound == Bound::Exact)
+                        - 8 * i32::from(new.generation.wrapping_sub(old.generation))
+                })
+                .unwrap()
+        });
+        bucket.store(way, new);
+        entries[way].valid
     }
-    pub fn write(&mut self, new: Entry) -> bool {
-        let index = new.key as usize & self.mask;
-        match &mut self.storage {
-            Storage::Local(entries) => replacement(&mut entries[index * 4..index * 4 + 4], new).1,
-            Storage::Shared(buckets) => buckets[index].write(new),
-        }
-    }
+
     #[cfg(test)]
     pub fn iter(&self) -> std::vec::IntoIter<Entry> {
-        match &self.storage {
-            Storage::Local(entries) => entries.clone(),
-            Storage::Shared(buckets) => buckets
-                .iter()
-                .flat_map(|b| b.snapshot().unwrap_or_default())
-                .collect(),
-        }
-        .into_iter()
-    }
-}
-fn probe(bucket: &[Entry], key: u64, context: u64, halfmove: u16, extensions: u8) -> Probe {
-    let mut found: Option<Entry> = None;
-    let mut move_entry: Option<Entry> = None;
-    let mut key_hit = false;
-    for &entry in bucket {
-        if !entry.valid || entry.key != key {
-            continue;
-        }
-        key_hit = true;
-        if entry.best.is_some() && move_entry.is_none_or(|old| entry.depth > old.depth) {
-            move_entry = Some(entry);
-        }
-        if entry.context == context
-            && entry.halfmove == halfmove
-            && entry.extensions_left == extensions
-            && found.is_none_or(|old| {
-                entry.depth > old.depth || (entry.depth == old.depth && entry.bound == Bound::Exact)
-            })
-        {
-            found = Some(entry);
-        }
-    }
-    Probe {
-        entry: found,
-        best: move_entry.and_then(|e| e.best),
-        key_hit,
-        collision: !key_hit && bucket.iter().all(|e| e.valid),
-    }
-}
-fn replacement(bucket: &mut [Entry], mut new: Entry) -> (Option<usize>, bool) {
-    if let Some(index) = bucket.iter().position(|old| {
-        old.valid
-            && old.key == new.key
-            && old.context == new.context
-            && old.halfmove == new.halfmove
-            && old.extensions_left == new.extensions_left
-    }) {
-        let old = bucket[index];
-        if new.best.is_none() {
-            new.best = old.best;
-        }
-        if old.generation == new.generation
-            && old.depth > new.depth + 3
-            && new.bound != Bound::Exact
-        {
-            if new.pv && !old.pv {
-                bucket[index].pv = true;
-                return (Some(index), false);
-            }
-            return (None, false);
-        }
-        new.pv |= old.pv;
-        bucket[index] = new;
-        return (Some(index), false);
-    }
-    let index = bucket.iter().position(|e| !e.valid).unwrap_or_else(|| {
-        bucket
+        self.buckets
             .iter()
-            .enumerate()
-            .min_by_key(|(_, old)| {
-                i32::from(old.depth) + 4 * i32::from(old.bound == Bound::Exact)
-                    - 8 * i32::from(new.generation.wrapping_sub(old.generation))
-            })
-            .unwrap()
-            .0
-    });
-    let replaced = bucket[index].valid;
-    bucket[index] = new;
-    (Some(index), replaced)
-}
-// key + full reversible-history fingerprint + metadata. Only searchable clocks
-// (<100) are stored. Unsupported metadata is rejected, never silently truncated.
-fn pack(entry: Entry) -> Option<[u64; 3]> {
-    if !entry.valid {
-        return Some([0; 3]);
+            .flat_map(|bucket| (0..WAYS).map(|way| bucket.load(way)))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
-    if entry.halfmove > 127
-        || !(0..=255).contains(&entry.depth)
-        || entry.extensions_left > 2
-        || i16::try_from(entry.score).is_err()
-    {
+}
+
+// data: move 0..15 | score 15..31 | depth 31..39 | generation 39..47 |
+// bound 47..49 | pv 49 | valid 50. Out-of-range metadata is rejected.
+fn pack(entry: Entry) -> Option<u64> {
+    if !entry.valid || !(0..=255).contains(&entry.depth) || i16::try_from(entry.score).is_err() {
         return None;
     }
-    let mv = entry
-        .best
-        .and_then(|mv| {
+    let mv = match entry.best {
+        None => 0,
+        Some(mv) => {
             if mv.from >= 64 || mv.to >= 64 || mv.from == mv.to {
                 return None;
             }
@@ -258,36 +167,37 @@ fn pack(entry: Entry) -> Option<[u64; 3]> {
                 Some(Piece::Queen) => 4,
                 _ => return None,
             };
-            Some(u64::from(mv.from) | (u64::from(mv.to) << 6) | (promotion << 12))
-        })
-        .unwrap_or(0);
+            u64::from(mv.from) | (u64::from(mv.to) << 6) | (promotion << 12)
+        }
+    };
     let bound = match entry.bound {
         Bound::Exact => 0,
         Bound::Lower => 1,
         Bound::Upper => 2,
     };
-    let meta = mv
-        | ((entry.score as i16 as u16 as u64) << 15)
-        | (u64::from(entry.halfmove) << 31)
-        | ((entry.depth as u64) << 38)
-        | (u64::from(entry.generation) << 46)
-        | (bound << 54)
-        | (u64::from(entry.extensions_left) << 56)
-        | (1 << 58)
-        | (u64::from(entry.pv) << 59);
-    Some([entry.key, entry.context, meta])
+    Some(
+        mv | ((entry.score as i16 as u16 as u64) << 15)
+            | ((entry.depth as u64) << 31)
+            | (u64::from(entry.generation) << 39)
+            | (bound << 47)
+            | (u64::from(entry.pv) << 49)
+            | VALID,
+    )
 }
-fn unpack([key, context, meta]: [u64; 3]) -> Entry {
-    if meta & (1 << 58) == 0 || meta >> 60 != 0 || (meta >> 56) & 3 == 3 {
+
+// Total for arbitrary words: a torn pair decodes to some entry whose key does
+// not match the probe, or to an invalid entry. Never panics.
+fn unpack(key: u64, data: u64) -> Entry {
+    if data & VALID == 0 || data >> 51 != 0 {
         return Entry::default();
     }
-    let bound = match (meta >> 54) & 3 {
+    let bound = match (data >> 47) & 3 {
         0 => Bound::Exact,
         1 => Bound::Lower,
         2 => Bound::Upper,
         _ => return Entry::default(),
     };
-    let encoded = meta & 0x7fff;
+    let encoded = data & 0x7fff;
     let best = if encoded == 0 {
         None
     } else {
@@ -307,16 +217,13 @@ fn unpack([key, context, meta]: [u64; 3]) -> Entry {
     };
     Entry {
         key,
-        context,
-        score: i32::from((meta >> 15) as u16 as i16),
-        halfmove: ((meta >> 31) & 127) as u16,
-        depth: ((meta >> 38) & 255) as i16,
-        generation: ((meta >> 46) & 255) as u8,
+        score: i32::from((data >> 15) as u16 as i16),
+        depth: ((data >> 31) & 255) as i16,
+        generation: ((data >> 39) & 255) as u8,
         bound,
-        extensions_left: ((meta >> 56) & 3) as u8,
         best,
         valid: true,
-        pv: meta & (1 << 59) != 0,
+        pv: data & (1 << 49) != 0,
     }
 }
 
@@ -332,94 +239,80 @@ mod tests {
             ..Entry::default()
         }
     }
+
     #[test]
-    fn four_colliding_keys_and_distinct_score_contexts_survive() {
-        assert_eq!(std::mem::size_of::<Entry>(), 32);
-        assert_eq!(std::mem::size_of::<Bucket>(), 128);
-        for shared in [false, true] {
-            let mut table = Table::new(128);
-            if shared {
-                let _ = table.shared_clone();
-            }
-            for key in 0..4 {
-                table.write(entry(key, 0, if key == 0 { 20 } else { 8 }));
-            }
-            for key in 0..4 {
-                assert!(table.probe(key, 0, 0, 0).entry.is_some());
-            }
-            assert!(table.probe(4, 0, 0, 0).collision);
-            for (ctx, clock, ext) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
-                assert!(table.probe(0, ctx, clock, ext).entry.is_none());
-            }
-            let mut other = entry(0, 0, 9);
-            other.context = 42;
-            table.write(other);
-            assert!(table.probe(0, 42, 0, 0).entry.is_some());
-            assert!(table.probe(0, 0, 0, 0).entry.is_some());
-            table.make_local();
-            assert!(table.probe(0, 42, 0, 0).entry.is_some());
+    fn four_colliding_keys_share_one_cache_line() {
+        assert_eq!(std::mem::size_of::<Bucket>(), 64);
+        assert_eq!(std::mem::align_of::<Bucket>(), 64);
+        let table = Table::new(64);
+        for key in 0..4 {
+            table.write(entry(key, 0, if key == 0 { 20 } else { 8 }));
         }
+        for key in 0..4 {
+            assert!(table.probe(key).entry.is_some());
+        }
+        assert!(table.probe(4).collision);
+        let shared = table.shared_clone();
+        assert!(shared.probe(3).entry.is_some());
+        shared.clear();
+        assert!(table.iter().all(|e| !e.valid));
     }
+
     #[test]
     fn replacement_prefers_aged_shallow_entries_and_wraps_age() {
-        let mut table = Table::new(128);
+        let table = Table::new(64);
         table.write(entry(0, 255, 2));
         for key in 1..4 {
             table.write(entry(key, 0, 20));
         }
         assert!(table.write(entry(4, 0, 10)));
-        assert!(table.probe(0, 0, 0, 0).entry.is_none());
+        assert!(table.probe(0).entry.is_none());
         for key in 1..=4 {
-            assert!(table.probe(key, 0, 0, 0).entry.is_some());
+            assert!(table.probe(key).entry.is_some());
         }
-        table.clear();
-        assert!(table.iter().all(|e| !e.valid));
     }
+
     #[test]
-    fn pv_survives_replacement_without_widening_score_context_or_losing_depth() {
-        for shared in [false, true] {
-            let mut table = Table::new(128);
-            if shared {
-                let _ = table.shared_clone();
-            }
-            let original = Entry {
-                score: 123,
-                bound: Bound::Lower,
-                ..entry(17, 3, 20)
-            };
-            table.write(original);
-            table.write(Entry {
-                pv: true,
-                score: -500,
-                bound: Bound::Upper,
-                ..entry(17, 3, 2)
-            });
-            let marked = table.probe(17, 0, 0, 0).entry.unwrap();
-            assert!(marked.pv);
-            assert_eq!((marked.depth, marked.score), (20, 123));
-            table.write(Entry {
-                score: 456,
-                bound: Bound::Exact,
-                ..entry(17, 3, 21)
-            });
-            let updated = table.probe(17, 0, 0, 0).entry.unwrap();
-            assert!(updated.pv);
-            assert_eq!((updated.depth, updated.score), (21, 456));
-            assert!(table.probe(17, 1, 0, 0).entry.is_none());
-            assert!(table.probe(17, 0, 1, 0).entry.is_none());
-            assert!(table.probe(17, 0, 0, 1).entry.is_none());
-            let mut other = entry(17, 3, 21);
-            other.context = 1;
-            table.write(other);
-            assert!(!table.probe(17, 1, 0, 0).entry.unwrap().pv);
-        }
-        let words = pack(Entry {
+    fn same_key_keeps_deeper_result_move_and_pv_tag() {
+        let table = Table::new(64);
+        let mv = Move {
+            from: 12,
+            to: 28,
+            promotion: None,
+        };
+        table.write(Entry {
+            score: 123,
+            bound: Bound::Lower,
+            best: Some(mv),
+            ..entry(17, 3, 20)
+        });
+        table.write(Entry {
             pv: true,
-            ..entry(1, 0, 2)
-        })
-        .unwrap();
-        assert!(!unpack([words[0], words[1], words[2] | (1 << 60)]).valid);
+            score: -500,
+            bound: Bound::Upper,
+            ..entry(17, 3, 2)
+        });
+        let marked = table.probe(17).entry.unwrap();
+        assert!(marked.pv);
+        assert_eq!((marked.depth, marked.score), (20, 123));
+        table.write(Entry {
+            score: 456,
+            bound: Bound::Exact,
+            ..entry(17, 3, 21)
+        });
+        let updated = table.probe(17).entry.unwrap();
+        assert!(updated.pv);
+        assert_eq!((updated.depth, updated.score), (21, 456));
+        assert_eq!(updated.best, Some(mv), "a move-less write keeps the move");
+        // A new search may overwrite a deep stale entry.
+        table.write(Entry {
+            score: 7,
+            bound: Bound::Upper,
+            ..entry(17, 4, 1)
+        });
+        assert_eq!(table.probe(17).entry.unwrap().score, 7);
     }
+
     #[test]
     fn packed_fields_roundtrip_and_invalid_ranges_are_rejected() {
         for promotion in [
@@ -431,14 +324,11 @@ mod tests {
         ] {
             let e = Entry {
                 key: u64::MAX,
-                context: 0x123456789abcdef,
                 score: -30127,
-                halfmove: 99,
-                depth: 122,
+                depth: 255,
                 generation: 255,
                 bound: Bound::Upper,
                 pv: true,
-                extensions_left: 2,
                 best: Some(Move {
                     from: 48,
                     to: 57,
@@ -446,52 +336,72 @@ mod tests {
                 }),
                 valid: true,
             };
-            let decoded = unpack(pack(e).unwrap());
+            let data = pack(e).unwrap();
+            let decoded = unpack(e.key, data);
             assert_eq!(decoded.key, e.key);
-            assert_eq!(decoded.context, e.context);
             assert_eq!(decoded.score, e.score);
-            assert_eq!(decoded.halfmove, e.halfmove);
             assert_eq!(decoded.depth, e.depth);
             assert_eq!(decoded.generation, e.generation);
             assert_eq!(decoded.bound as u8, e.bound as u8);
-            assert_eq!(decoded.extensions_left, e.extensions_left);
             assert_eq!(decoded.best, e.best);
             assert_eq!(decoded.pv, e.pv);
         }
-        let mut e = entry(0, 0, 1);
-        e.halfmove = 128;
+        let mut e = entry(0, 0, 256);
         assert!(pack(e).is_none());
-        e.halfmove = 0;
+        e.depth = -1;
+        assert!(pack(e).is_none());
+        e.depth = 0;
         e.score = 32768;
         assert!(pack(e).is_none());
+        assert!(!unpack(0, pack(entry(0, 0, 1)).unwrap() | (1 << 51)).valid);
+        let table = Table::new(64);
+        assert!(!table.write(Entry {
+            score: 40_000,
+            ..entry(9, 0, 3)
+        }));
+        assert!(table.probe(9).entry.is_none());
     }
+
+    #[test]
+    fn mismatched_key_and_data_words_read_as_a_miss() {
+        let table = Table::new(64);
+        let a = Entry {
+            score: 111,
+            ..entry(0x1234_5678_9abc_def0, 0, 5)
+        };
+        let b = Entry {
+            score: -222,
+            ..entry(0x0fed_cba9_8765_4320, 1, 9)
+        };
+        table.write(a);
+        let bucket = &table.buckets[a.key as usize & table.mask];
+        let way = (0..WAYS).find(|&w| bucket.load(w).key == a.key).unwrap();
+        // Simulate a torn write: only the data word of `b` landed.
+        bucket.slots[way][1].store(pack(b).unwrap(), Relaxed);
+        assert!(table.probe(a.key).entry.is_none());
+        assert!(table.probe(b.key).entry.is_none());
+    }
+
     #[test]
     fn concurrent_publication_never_accepts_torn_metadata() {
-        let mut table = Table::new(128 * 16);
+        let table = Table::new(64 * 16);
         let mut handles = vec![];
         for worker in 0..4 {
-            let mut shared = table.shared_clone();
+            let shared = table.shared_clone();
             handles.push(std::thread::spawn(move || {
                 for i in 0..20000u64 {
-                    let key = (i * 13 + worker) % 64;
-                    let context = key ^ 0x0045_ab11_9988;
+                    let key = ((i * 13 + worker) % 64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let small = key >> 58;
                     let e = Entry {
-                        context,
-                        halfmove: (key % 100) as u16,
-                        score: key as i32 * 97 - 3000,
-                        extensions_left: (key % 3) as u8,
-                        pv: key.is_multiple_of(2),
-                        ..entry(key, key as u8, (key % 120 + 1) as i16)
+                        score: small as i32 * 97 - 3000,
+                        pv: small % 2 == 0,
+                        ..entry(key, small as u8, (small % 120 + 1) as i16)
                     };
                     shared.write(e);
-                    if let Some(actual) = shared
-                        .probe(key, context, e.halfmove, e.extensions_left)
-                        .entry
-                    {
+                    if let Some(actual) = shared.probe(key).entry {
                         assert_eq!(actual.score, e.score);
                         assert_eq!(actual.depth, e.depth);
                         assert_eq!(actual.generation, e.generation);
-                        assert_eq!(actual.pv, e.pv);
                     }
                 }
             }));

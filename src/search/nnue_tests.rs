@@ -125,10 +125,7 @@ fn null_exclusion_and_cancelled_branches_leave_parent_accumulators_exact() {
             1,
             beta - 1,
             beta,
-            NodeState {
-                history: 0,
-                extensions_left: 0,
-            },
+            NodeState { extensions_left: 0 },
         );
         assert_eq!(result.is_some(), budget.is_none());
         assert!(ctx.null_probes > 0);
@@ -143,20 +140,7 @@ fn null_exclusion_and_cancelled_branches_leave_parent_accumulators_exact() {
     let mut ctx = super::tests::null_context(&mut search, &limits, board);
     ctx.nnue = Some(NnueStack::new(&network, &board));
     let excluded = board.parse_uci_move("e2e4").unwrap();
-    assert!(
-        ctx.verify_excluding(
-            &board,
-            3,
-            1,
-            100,
-            NodeState {
-                history: 0,
-                extensions_left: 0
-            },
-            excluded
-        )
-        .is_some()
-    );
+    assert!(ctx.verify_excluding(&board, 3, 1, 100, excluded).is_some());
     assert_eq!(
         ctx.raw_evaluate(&board, 1),
         network.evaluate_reference(&board)
@@ -431,10 +415,7 @@ fn probcut_requires_cut_node_and_restores_cancelled_capture_state() {
         let mut ctx = super::tests::null_context(&mut search, &limits, board);
         ctx.search.set_null_pruning(false);
         let path = ctx.path.clone();
-        let state = NodeState {
-            history: 0,
-            extensions_left: 0,
-        };
+        let state = NodeState { extensions_left: 0 };
         let score = ctx.node_typed(&board, 6, 1, threshold - 1, threshold, state, cut_node);
         assert_eq!(ctx.path, path);
         if cut_node {
@@ -470,53 +451,36 @@ fn tt_pv_protects_a_nonpv_node_from_static_fail_high() {
         ctx.search.set_null_pruning(false);
         ctx.search.table.write(Entry {
             key: board.hash(),
-            context: 0,
-            halfmove: 0,
             pv,
             depth: 0,
             valid: true,
             bound: Bound::Upper,
             ..Entry::default()
         });
-        let score = ctx.node(
-            &board,
-            4,
-            1,
-            -1001,
-            -1000,
-            NodeState {
-                history: 0,
-                extensions_left: 0,
-            },
-        );
+        let score = ctx.node(&board, 4, 1, -1001, -1000, NodeState { extensions_left: 0 });
         assert!(score.unwrap() >= -1000);
         assert_eq!(ctx.nodes > 1, pv);
     }
 }
 
 #[test]
-fn modern_exclusion_prunes_descendants_without_learning_or_publishing_tt_scores() {
+fn modern_exclusion_prunes_descendants_without_learning_or_publishing_the_excluded_node() {
     let board = Board::startpos();
     let mut search = Search::new(1);
     let limits = Limits::default();
     let mut ctx = super::tests::null_context(&mut search, &limits, board);
     let excluded = board.parse_uci_move("e2e4").unwrap();
-    let score = ctx
-        .verify_excluding(
-            &board,
-            5,
-            1,
-            1000,
-            NodeState {
-                history: 0,
-                extensions_left: 2,
-            },
-            excluded,
-        )
-        .unwrap();
+    let score = ctx.verify_excluding(&board, 5, 1, 1000, excluded).unwrap();
     assert!(score < 1000);
     assert!(ctx.stats.reverse_cutoffs > 0);
-    assert!(ctx.search.table.iter().all(|e| !e.valid));
+    // Descendants are ordinary positions and may be stored; the node with an
+    // excluded move is not a full search of the root position.
+    assert!(
+        ctx.search
+            .table
+            .iter()
+            .all(|e| !e.valid || e.key != board.hash())
+    );
     assert!(
         ctx.search
             .history
@@ -552,22 +516,10 @@ fn clear_singularity_can_use_two_plies_but_never_exceeds_the_line_budget() {
         depth: 5,
         best: Some(mv),
         bound: Bound::Lower,
-        extensions_left: 2,
         valid: true,
         ..Entry::default()
     });
-    let _ = ctx.node_typed(
-        &board,
-        8,
-        1,
-        -1,
-        0,
-        NodeState {
-            history: 0,
-            extensions_left: 2,
-        },
-        true,
-    );
+    let _ = ctx.node_typed(&board, 8, 1, -1, 0, NodeState { extensions_left: 2 }, true);
     assert!(ctx.stats.singular_verification_nodes > 0);
     assert!(ctx.stats.singular_double_extensions > 0);
     assert!(ctx.stats.max_main_ply <= 10);

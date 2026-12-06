@@ -112,11 +112,12 @@ pub fn run(
             result.stats.correction_updates
         );
         println!(
-            "tt probes={} keys={} contexts={} cutoffs={} collisions={} replaced={} extensions={} lmr={} researches={}",
+            "tt probes={} hits={} cutoffs={} q_probes={} q_cutoffs={} collisions={} replaced={} extensions={} lmr={} researches={}",
             result.stats.tt_probes,
             result.stats.tt_key_hits,
-            result.stats.tt_context_hits,
             result.stats.tt_cutoffs,
+            result.stats.q_tt_probes,
+            result.stats.q_tt_cutoffs,
             result.stats.tt_collisions,
             result.stats.tt_replacements,
             result.stats.extensions,

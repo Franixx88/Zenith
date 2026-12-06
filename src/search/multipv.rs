@@ -5,7 +5,6 @@ impl Context<'_> {
     pub(super) fn search_multiple(
         &mut self,
         board: &Board,
-        history: u64,
         repeated: bool,
         mut result: SearchResult,
         on_info: &mut impl FnMut(SearchInfo),
@@ -65,9 +64,7 @@ impl Context<'_> {
                     guess + window
                 };
                 let score = loop {
-                    let Some(score) =
-                        self.negamax(board, i16::from(depth), 0, alpha, beta, history)
-                    else {
+                    let Some(score) = self.negamax(board, i16::from(depth), 0, alpha, beta) else {
                         break None;
                     };
                     if score <= alpha || score >= beta {

@@ -95,6 +95,9 @@ impl fmt::Display for Move {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Board {
     pieces: [[u64; 6]; 2],
+    // Square-indexed mirror of `pieces` for O(1) piece_at: 0 is empty,
+    // otherwise square_code(color, piece). Updated wherever `pieces` changes.
+    squares: [u8; 64],
     // Piece placement and castling. The public side field and legal en passant
     // are incorporated by hash(), so changing the public side cannot stale it.
     position_key: u64,
@@ -125,6 +128,7 @@ impl Board {
         }
         let mut board = Self {
             pieces: [[0; 6]; 2],
+            squares: [0; 64],
             position_key: 0,
             side_to_move: match fields[1] {
                 "w" => Color::White,
@@ -176,6 +180,7 @@ impl Board {
                     };
                     let square = (7 - fen_rank as u8) * 8 + file;
                     board.pieces[color.index()][piece.index()] |= bit(square);
+                    board.squares[square as usize] = square_code(color, piece);
                     file += 1;
                 }
                 if file > 8 {
@@ -321,18 +326,11 @@ impl Board {
         self.pieces[color.index()][piece.index()]
     }
 
+    #[inline]
     pub fn piece_at(&self, square: u8) -> Option<(Color, Piece)> {
-        if square >= 64 {
-            return None;
-        }
-        for color in [Color::White, Color::Black] {
-            for piece in PIECES {
-                if self.bitboard(color, piece) & bit(square) != 0 {
-                    return Some((color, piece));
-                }
-            }
-        }
-        None
+        self.squares
+            .get(square as usize)
+            .and_then(|&code| DECODE[code as usize])
     }
 
     pub fn legal_moves(&self) -> Vec<Move> {
@@ -468,6 +466,7 @@ impl Board {
         debug_assert!(mv.from < 64 && mv.to < 64);
         let captured = self.piece_at(mv.to);
         next.pieces[color.index()][piece.index()] &= !bit(mv.from);
+        next.squares[mv.from as usize] = 0;
         if let Some((captured_color, captured_piece)) = captured {
             debug_assert_eq!(captured_color, enemy);
             debug_assert_ne!(captured_piece, Piece::King);
@@ -480,8 +479,11 @@ impl Board {
                 mv.to + 8
             };
             next.pieces[enemy.index()][Piece::Pawn.index()] &= !bit(victim);
+            next.squares[victim as usize] = 0;
         }
-        next.pieces[color.index()][mv.promotion.unwrap_or(piece).index()] |= bit(mv.to);
+        let placed = mv.promotion.unwrap_or(piece);
+        next.pieces[color.index()][placed.index()] |= bit(mv.to);
+        next.squares[mv.to as usize] = square_code(color, placed);
         if piece == Piece::King {
             next.castling &= match color {
                 Color::White => !(WHITE_KING_SIDE | WHITE_QUEEN_SIDE),
@@ -495,6 +497,8 @@ impl Board {
                 };
                 next.pieces[color.index()][Piece::Rook.index()] &= !bit(rook_from);
                 next.pieces[color.index()][Piece::Rook.index()] |= bit(rook_to);
+                next.squares[rook_from as usize] = 0;
+                next.squares[rook_to as usize] = square_code(color, Piece::Rook);
             }
         }
         // Moving from, or capturing on, a rook home square permanently loses its right.
@@ -869,6 +873,25 @@ const fn bit(square: u8) -> u64 {
     1u64 << square
 }
 
+const fn square_code(color: Color, piece: Piece) -> u8 {
+    1 + color as u8 * 6 + piece as u8
+}
+
+const DECODE: [Option<(Color, Piece)>; 13] = {
+    let mut table = [None; 13];
+    let mut index = 0;
+    while index < 12 {
+        let color = if index < 6 {
+            Color::White
+        } else {
+            Color::Black
+        };
+        table[index + 1] = Some((color, PIECES[index % 6]));
+        index += 1;
+    }
+    table
+};
+
 fn piece_key(color: Color, piece: Piece, square: u8) -> u64 {
     ZOBRIST[(color.index() * 6 + piece.index()) * 64 + square as usize]
 }
@@ -1069,6 +1092,42 @@ mod tests {
 
     fn fen(text: &str) -> Board {
         Board::from_fen(text).unwrap()
+    }
+
+    #[test]
+    fn mailbox_mirrors_bitboards_through_special_moves() {
+        fn check(board: &Board) {
+            for square in 0..64u8 {
+                let expected = [Color::White, Color::Black]
+                    .into_iter()
+                    .flat_map(|color| PIECES.map(|piece| (color, piece)))
+                    .find(|&(color, piece)| board.bitboard(color, piece) & bit(square) != 0);
+                assert_eq!(board.piece_at(square), expected, "{}", board.to_fen());
+            }
+            assert_eq!(board.piece_at(64), None);
+        }
+        fn walk(board: &Board, depth: u8) {
+            check(board);
+            if depth > 0 {
+                for mv in board.legal_moves() {
+                    walk(&board.make_move(mv), depth - 1);
+                }
+            }
+        }
+        for text in [
+            STARTPOS,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2",
+        ] {
+            walk(&fen(text), 3);
+        }
+        assert_eq!(DECODE[0], None);
+        assert_eq!(
+            DECODE[square_code(Color::Black, Piece::Queen) as usize],
+            Some((Color::Black, Piece::Queen))
+        );
     }
 
     #[test]
