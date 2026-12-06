@@ -411,6 +411,74 @@ impl LegacyAccumulator<'_> {
                 self.bucket_refreshes += 1;
             }
         }
+        // Legal moves have at most two removals and two additions. Collect
+        // them once, then fuse each perspective into one pass over its lanes.
+        // Arbitrary FEN resets keep the general bounded update below.
+        let empty = (Color::White, Piece::Pawn, 0u8);
+        let mut removed = [empty; 2];
+        let mut added = [empty; 2];
+        for color in [Color::White, Color::Black] {
+            for piece in PIECES {
+                let before = self.board.bitboard(color, piece);
+                let after = next.bitboard(color, piece);
+                visit(before & !after, |square| {
+                    if changes.removed < 2 {
+                        removed[changes.removed as usize] = (color, piece, square);
+                    }
+                    changes.removed += 1;
+                });
+                visit(after & !before, |square| {
+                    if changes.added < 2 {
+                        added[changes.added as usize] = (color, piece, square);
+                    }
+                    changes.added += 1;
+                });
+            }
+        }
+        if changes.removed <= 2 && changes.added <= 2 {
+            let network = self.network;
+            for perspective in [Color::White, Color::Black] {
+                if refreshed[perspective.index()] {
+                    continue;
+                }
+                let bank = self.buckets[perspective.index()] * INPUTS;
+                let row = |(color, piece, square)| {
+                    let offset = (bank + feature_index(perspective, color, piece, square)) * HIDDEN;
+                    &network.parameters.feature_weights[offset..offset + HIDDEN]
+                };
+                let sums = &mut self.sums[perspective.index()];
+                match (changes.removed, changes.added) {
+                    (1, 1) => kernels::update_delta(
+                        network.backend,
+                        sums,
+                        [row(removed[0])],
+                        [row(added[0])],
+                    ),
+                    (2, 1) => kernels::update_delta(
+                        network.backend,
+                        sums,
+                        [row(removed[0]), row(removed[1])],
+                        [row(added[0])],
+                    ),
+                    (2, 2) => kernels::update_delta(
+                        network.backend,
+                        sums,
+                        [row(removed[0]), row(removed[1])],
+                        [row(added[0]), row(added[1])],
+                    ),
+                    _ => {
+                        for &(color, piece, square) in &removed[..changes.removed as usize] {
+                            self.change_half(perspective, color, piece, square, false);
+                        }
+                        for &(color, piece, square) in &added[..changes.added as usize] {
+                            self.change_half(perspective, color, piece, square, true);
+                        }
+                    }
+                }
+            }
+            self.board = *next;
+            return changes;
+        }
         for adding in [false, true] {
             for color in [Color::White, Color::Black] {
                 for piece in PIECES {
@@ -421,11 +489,6 @@ impl LegacyAccumulator<'_> {
                     } else {
                         before & !after
                     };
-                    if adding {
-                        changes.added += changed.count_ones();
-                    } else {
-                        changes.removed += changed.count_ones();
-                    }
                     visit(changed, |square| {
                         for perspective in [Color::White, Color::Black] {
                             if !refreshed[perspective.index()] {

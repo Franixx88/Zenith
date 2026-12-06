@@ -1828,20 +1828,17 @@ impl Context<'_> {
                     && !next.in_check(next.side_to_move)
                     && !self.search.killers[ply].contains(&Some(mv))
                     && !self.is_countermove(board, mv, ply)
-                    && self.quiet_history(board, mv, ply) < 4000
+                    && history < 4000
                 {
                     if self.search.modern {
                         policy.lmr(base_reduction, history)
                     } else if self.search.enhancements {
                         let base = self.search.reductions
                             [(depth as usize).min(127) * 256 + number.min(255)];
-                        (base
-                            - i16::from(improving)
-                            - (self.quiet_history(board, mv, ply) / 4000) as i16)
-                            .clamp(
-                                1,
-                                (1 + i16::from(depth >= 6) + i16::from(depth >= 9)).min(depth - 2),
-                            )
+                        (base - i16::from(improving) - (history / 4000) as i16).clamp(
+                            1,
+                            (1 + i16::from(depth >= 6) + i16::from(depth >= 9)).min(depth - 2),
+                        )
                     } else {
                         1 + i16::from(depth >= 6 && number >= 8)
                     }

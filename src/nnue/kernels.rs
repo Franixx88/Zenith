@@ -5,17 +5,17 @@
 use super::{Backend, QA};
 
 /// All removals precede additions, preserving the accumulator's signed bounds.
-pub(super) fn update_delta<const R: usize, const A: usize>(
+pub(super) fn update_delta<const N: usize, const R: usize, const A: usize>(
     backend: Backend,
-    sums: &mut [i16; 512],
+    sums: &mut [i16; N],
     removed: [&[i16]; R],
     added: [&[i16]; A],
 ) {
-    assert!(R <= 2 && A <= 2);
-    assert!(removed.iter().chain(&added).all(|row| row.len() == 512));
+    assert!(N.is_multiple_of(16) && R <= 2 && A <= 2);
+    assert!(removed.iter().chain(&added).all(|row| row.len() == N));
     #[cfg(target_arch = "x86_64")]
     if backend == Backend::Avx2 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: CPU and all 512-lane row bounds checked above.
+        // SAFETY: CPU checked; N is a multiple of 16 and every row has N lanes.
         unsafe { avx2_delta(sums, removed, added) };
         return;
     }
@@ -32,14 +32,14 @@ pub(super) fn update_delta<const R: usize, const A: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn avx2_delta<const R: usize, const A: usize>(
-    sums: &mut [i16; 512],
+unsafe fn avx2_delta<const N: usize, const R: usize, const A: usize>(
+    sums: &mut [i16; N],
     removed: [&[i16]; R],
     added: [&[i16]; A],
 ) {
     use std::arch::x86_64::*;
-    for i in (0..512).step_by(16) {
-        // SAFETY: i+16<=512 for the accumulator and every validated row.
+    for i in (0..N).step_by(16) {
+        // SAFETY: i+16<=N for the accumulator and every validated row.
         unsafe {
             let mut sum = _mm256_loadu_si256(sums.as_ptr().add(i).cast());
             for row in removed {

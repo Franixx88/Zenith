@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+mod magic;
 mod move_list;
 mod see;
 pub(crate) use move_list::{EMPTY_MOVE, MAX_MOVES, MoveList};
@@ -348,7 +349,72 @@ impl Board {
 
     /// Exact existence check; stop checking legality after the first legal move.
     pub fn has_legal_move(&self) -> bool {
-        self.first_legal().is_some()
+        self.has_free_move() || self.first_legal().is_some()
+    }
+
+    /// Sufficient, never necessary: outside check, any non-en-passant move of
+    /// a man that does not shield its king from an enemy slider is legal.
+    /// Shields are over-approximated, which only sends more positions to the
+    /// exact path. Costs a few table reads instead of generation and a copy.
+    fn has_free_move(&self) -> bool {
+        let color = self.side_to_move;
+        let enemy = color.other();
+        let own = self.occupied_by(color);
+        let occupied = own | self.occupied_by(enemy);
+        let king_bit = self.bitboard(color, Piece::King);
+        let king = king_bit.trailing_zeros() as u8;
+        let queens = self.bitboard(enemy, Piece::Queen);
+        let straight = queens | self.bitboard(enemy, Piece::Rook);
+        let diagonal = queens | self.bitboard(enemy, Piece::Bishop);
+        let rook_view = sliding_attacks(king, occupied, &ORTHOGONALS);
+        let bishop_view = sliding_attacks(king, occupied, &DIAGONALS);
+        if (rook_view & straight) | (bishop_view & diagonal) != 0
+            || PAWN_ATTACKS[color.index()][king as usize] & self.bitboard(enemy, Piece::Pawn) != 0
+            || KNIGHT_ATTACKS[king as usize] & self.bitboard(enemy, Piece::Knight) != 0
+        {
+            return false;
+        }
+        // Own men next to the king on a line where removing them reveals an
+        // enemy slider of that line's kind. All of them count as shields.
+        let mut shields = 0;
+        let rook_guards = rook_view & own;
+        if sliding_attacks(king, occupied ^ rook_guards, &ORTHOGONALS) & !rook_view & straight != 0
+        {
+            shields |= rook_guards;
+        }
+        let bishop_guards = bishop_view & own;
+        if sliding_attacks(king, occupied ^ bishop_guards, &DIAGONALS) & !bishop_view & diagonal
+            != 0
+        {
+            shields |= bishop_guards;
+        }
+        let free = own & !shields & !king_bit;
+        let targets = !own & !self.bitboard(enemy, Piece::King);
+        let pawns = self.bitboard(color, Piece::Pawn) & free;
+        let pushes = if color == Color::White {
+            pawns << 8
+        } else {
+            pawns >> 8
+        };
+        if pushes & !occupied != 0 {
+            return true;
+        }
+        let mut knights = self.bitboard(color, Piece::Knight) & free;
+        while knights != 0 {
+            if KNIGHT_ATTACKS[pop_lsb(&mut knights) as usize] & targets != 0 {
+                return true;
+            }
+        }
+        for piece in [Piece::Queen, Piece::Rook, Piece::Bishop] {
+            let mut sliders = self.bitboard(color, piece) & free;
+            while sliders != 0 {
+                let from = pop_lsb(&mut sliders);
+                if self.piece_attacks(piece, color, from) & targets != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn first_legal(&self) -> Option<(Move, Self)> {
@@ -923,52 +989,13 @@ fn add_pawn_move(moves: &mut MoveList, from: u8, to: u8) {
 const DIAGONALS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
 const ORTHOGONALS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
-const fn generate_rays(directions: &[(i8, i8); 4]) -> [[u64; 64]; 4] {
-    let mut rays = [[0; 64]; 4];
-    let mut direction = 0;
-    while direction < 4 {
-        let mut square = 0;
-        while square < 64 {
-            let mut file = (square % 8) as i8 + directions[direction].0;
-            let mut rank = (square / 8) as i8 + directions[direction].1;
-            while file >= 0 && file < 8 && rank >= 0 && rank < 8 {
-                rays[direction][square] |= bit((rank * 8 + file) as u8);
-                file += directions[direction].0;
-                rank += directions[direction].1;
-            }
-            square += 1;
-        }
-        direction += 1;
-    }
-    rays
-}
-
-static BISHOP_RAYS: [[u64; 64]; 4] = generate_rays(&DIAGONALS);
-static ROOK_RAYS: [[u64; 64]; 4] = generate_rays(&ORTHOGONALS);
-
-#[inline]
+#[inline(always)]
 fn sliding_attacks(square: u8, occupied: u64, directions: &[(i8, i8); 4]) -> u64 {
-    let rays = if directions == &DIAGONALS {
-        &BISHOP_RAYS
+    if directions == &DIAGONALS {
+        magic::bishop(square, occupied)
     } else {
-        &ROOK_RAYS
-    };
-    let mut attacks = 0;
-    for (direction, &(df, dr)) in directions.iter().enumerate() {
-        let ray = rays[direction][square as usize];
-        let blockers = ray & occupied;
-        attacks |= if blockers == 0 {
-            ray
-        } else {
-            let nearest = if df + 8 * dr > 0 {
-                blockers.trailing_zeros()
-            } else {
-                63 - blockers.leading_zeros()
-            };
-            ray & !rays[direction][nearest as usize]
-        };
+        magic::rook(square, occupied)
     }
-    attacks
 }
 
 const fn leaper_attacks(deltas: &[(i8, i8)]) -> [u64; 64] {
@@ -1092,6 +1119,49 @@ mod tests {
 
     fn fen(text: &str) -> Board {
         Board::from_fen(text).unwrap()
+    }
+
+    #[test]
+    fn free_move_shortcut_never_contradicts_full_generation() {
+        // Stalemates where the only other man is pinned, plus ordinary ones.
+        for text in [
+            "7k/8/3b4/8/8/7p/8/r5NK w - - 0 1",
+            "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+            "k7/8/8/8/8/5b2/6P1/7K w - - 0 1",
+            "4k3/8/8/8/1b6/8/3P4/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/r2B3K/8 w - - 0 1",
+        ] {
+            let board = fen(text);
+            assert_eq!(board.has_legal_move(), !board.legal_moves().is_empty());
+            assert!(!board.has_free_move() || !board.legal_moves().is_empty());
+        }
+        assert!(!fen("7k/8/3b4/8/8/7p/8/r5NK w - - 0 1").has_legal_move());
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut shortcuts = 0;
+        for (_, text) in crate::bench::POSITIONS {
+            for _ in 0..40 {
+                let mut board = fen(text);
+                for _ in 0..160 {
+                    let moves = board.legal_moves();
+                    let free = board.has_free_move();
+                    shortcuts += u32::from(free);
+                    assert!(!free || !moves.is_empty(), "{}", board.to_fen());
+                    assert!(!free || !board.in_check(board.side_to_move));
+                    assert_eq!(board.has_legal_move(), !moves.is_empty());
+                    if moves.is_empty() || board.halfmove_clock >= 100 {
+                        break;
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    board = board.make_move(moves[(state % moves.len() as u64) as usize]);
+                }
+            }
+        }
+        assert!(
+            shortcuts > 10_000,
+            "the shortcut must cover ordinary positions"
+        );
     }
 
     #[test]
