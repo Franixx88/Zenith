@@ -11,7 +11,8 @@ c_k = c / (k+1)^0.101 and a_k = a / (A+k+1)^0.602, A = 0.1 * iterations.
 The engine must list the parameters as UCI spin options: build it with
 ``cargo build --release --features tune``. State is written after every
 iteration to ``OUT/state.json``; ``--resume`` continues an interrupted run.
-Openings come from the same family book as tools/engine_test.py.
+Openings: a seeded pool drawn once from the same UHO EPD book as
+tools/engine_test.py, shuffled differently for every iteration.
 
     .venv-nnue/Scripts/python.exe tools/spsa.py ENGINE OUT --iterations 3000 \
         --tc 0:05+0.05 --concurrency 3 --option EvalFile=ABS_NET
@@ -30,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from engine_test import opening_book  # noqa: E402
+from engine_test import DEFAULT_BOOK, prepare_openings  # noqa: E402
 
 ALPHA, GAMMA = 0.602, 0.101
 RESULT = re.compile(r"Wins: (\d+), Losses: (\d+), Draws: (\d+)")
@@ -72,8 +73,7 @@ def play(args, plus: dict[str, int], minus: dict[str, int], seed: int, workdir: 
     each += [f"option.{option}" for option in args.option]
     command = [args.fastchess, *engines, *each, "-rounds", str(args.pairs), "-games", "2", "-repeat",
                "-concurrency", str(min(args.concurrency, 2 * args.pairs)),
-               "-openings", f"file={workdir / 'openings.pgn'}", "format=pgn", "order=random",
-               "plies=8", "-srand", str(seed), "-output", "format=fastchess"]
+               *args.opening_args, "-srand", str(seed), "-output", "format=fastchess"]
     result = subprocess.run(command, capture_output=True, text=True, timeout=args.timeout,
                             cwd=workdir)
     found = RESULT.findall(result.stdout)
@@ -104,12 +104,14 @@ def main() -> None:
     parser.add_argument("--params", type=Path, help="JSON with value/min/max/c_end/r_end per parameter")
     parser.add_argument("--only", nargs="*", help="tune only these parameter names")
     parser.add_argument("--fastchess", default=str(ROOT / "target/fastchess/fastchess-windows-x86-64/fastchess.exe"))
-    parser.add_argument("--book", type=Path, default=ROOT / "data/openings.txt")
+    parser.add_argument("--book", type=Path, default=DEFAULT_BOOK)
     parser.add_argument("--seed", type=int, default=20261219)
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     args.engine = args.engine.resolve(strict=True)
+    # Fastchess runs inside OUT, so every path handed to it must be absolute.
+    args.out = args.out.resolve()
     state_path = args.out / "state.json"
 
     if args.resume:
@@ -128,8 +130,14 @@ def main() -> None:
             parser.error("no tunable spin options; build the engine with --features tune")
         state = dict(iterations=args.iterations, iteration=0, params=params, wins=0, losses=0,
                      draws=0, args={k: str(v) for k, v in vars(args).items()}, started=time.time())
-        opening_book(args.book, args.out / "openings.pgn", "all")
+        # Every iteration shuffles this pool with its own seed.
+        pool = max(10_000, args.iterations * args.pairs)
+        _, _, opening_args, _ = prepare_openings(args.book, args.out, pool, args.seed, order="random")
+        state["opening_args"] = opening_args
     params = state["params"]
+    # Runs started before EPD support used the family book's PGN.
+    args.opening_args = state.get("opening_args") or [
+        "-openings", f"file={args.out / 'openings.pgn'}", "format=pgn", "order=random", "plies=8"]
     rng = random.Random(f"{args.seed}:{state['iteration']}")
     log = (args.out / "iterations.jsonl").open("a", encoding="utf-8")
 

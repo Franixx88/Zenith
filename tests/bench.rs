@@ -48,3 +48,35 @@ fn neural_bench_uses_model_and_rejects_bad_input_before_search() {
     assert!(!missing.status.success());
     assert!(missing.stdout.is_empty());
 }
+
+#[test]
+fn bench_ends_with_the_tester_line_and_plays_the_startup_network() {
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zenith"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let default = run(&["bench", "2"]);
+    let classical = run(&["bench", "2", "--eval-file", "<empty>"]);
+    assert!(classical.contains("evaluation=classical"), "{classical}");
+    let embedded = !zenith::nnue::EMBEDDED_NAME.is_empty();
+    assert_eq!(default.contains("evaluation=nnue-"), embedded, "{default}");
+    for text in [&default, &classical] {
+        let total: u64 = text
+            .lines()
+            .find_map(|line| line.strip_prefix("total nodes="))
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        // OpenBench reads "<nodes> nodes <nps> nps" from the last line.
+        let last: Vec<&str> = text.lines().last().unwrap().split(' ').collect();
+        assert_eq!(last.len(), 4, "{last:?}");
+        assert_eq!((last[1], last[3]), ("nodes", "nps"));
+        assert_eq!(last[0].parse::<u64>().unwrap(), total);
+        assert!(last[2].parse::<u64>().unwrap() > 0);
+    }
+}

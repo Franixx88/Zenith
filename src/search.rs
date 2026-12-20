@@ -1352,6 +1352,13 @@ impl Context<'_> {
         false
     }
 
+    /// Records a child's key on the path and starts loading its TT bucket,
+    /// which the child probes after its draw checks and evaluation update.
+    fn push_child(&mut self, key: u64) {
+        self.search.table.prefetch(key);
+        self.path.push(key);
+    }
+
     /// Whether the side to move has one quiet move back into a position of
     /// this game or line, a draw under the rules of `is_draw`: inside the
     /// tree one earlier occurrence suffices, at or before the root the
@@ -1621,7 +1628,7 @@ impl Context<'_> {
             let passed = board.null_move().expect("guard excludes check");
             let saved_floor = self.repetition_floor;
             self.repetition_floor = self.path.len();
-            self.path.push(passed.hash());
+            self.push_child(passed.hash());
             self.pruning_suppressed = !self.search.modern;
             let saved_null = self.null_child;
             self.null_child = Some(ply + 1);
@@ -1727,7 +1734,7 @@ impl Context<'_> {
                     self.stats.probcut_probes += 1;
                     let old_prior = self.prior[ply];
                     self.prior[ply] = Some(Played::new(board, mv));
-                    self.path.push(next.hash());
+                    self.push_child(next.hash());
                     let mut score = self
                         .quiescence(&next, ply + 1, -threshold, -threshold + 1)
                         .map(|v| -v);
@@ -1908,7 +1915,7 @@ impl Context<'_> {
                 extensions_left: state.extensions_left - extension.max(0) as u8,
             };
             self.prior[ply] = Some(Played::new(board, mv));
-            self.path.push(next_key);
+            self.push_child(next_key);
             let child = if number == 0 {
                 self.node_typed(
                     &next,
@@ -2322,7 +2329,7 @@ impl Context<'_> {
                 }
             }
             self.prior[ply] = Some(Played::new(board, mv));
-            self.path.push(next.hash());
+            self.push_child(next.hash());
             let score = self
                 .quiescence(&next, ply + 1, -beta, -alpha)
                 .map(|score| -score);

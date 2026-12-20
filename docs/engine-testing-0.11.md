@@ -54,17 +54,23 @@ alpha=beta=0.05. `--sprt 0 5` означает гипотезы об относ�
 граница не пересечена, результат `inconclusive`. Восемь контрольных партий или
 положительный счёт не заменяют этот критерий.
 
-128 дебютных корней разделены по **семействам**, а не соседним строкам:
-F01–F16 для calibration, F17–F32 для holdout, по 64 уникальные позиции.
-Набор небольшой: при большем числе пар он повторяется. Перед длительным
-подтверждающим тестом нужен более широкий независимый дебютный набор;
-существующий стенд не устраняет эту статистическую границу.
+По умолчанию дебюты берутся из книги UHO `data/books/UHO_Lichess_4852_v1.epd`
+(2,6 млн позиций, источник и установка — `data/books/README.md`). Каждый матч
+записывает в `openings.epd` свою выборку из `--pairs` разных позиций (seed
+`--seed`) и играет их по порядку, так что дебюты внутри матча не повторяются.
+Пары узнаются по стартовой позиции (тег FEN): ходов из книги в EPD нет.
+
+Старая книга `data/openings.txt` (`--book data/openings.txt`) — 128 корней,
+разделённых по **семействам**, а не соседним строкам: F01–F16 для calibration,
+F17–F32 для holdout, по 64 уникальные позиции. Она мала и при большем числе пар
+повторяется, поэтому годится только для калибровочных прогонов; `--split`
+работает только с ней.
 
 Пример проверки отдельной фичи:
 
 ```powershell
-.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/singular-example --pairs 512 --tc 0:02+0.05 --overhead 30 --threads 1 --concurrency 4 --split calibration --candidate-option "Singular Extensions=true" --sprt 0 5
-.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/voting-example --pairs 128 --tc 0:02+0.05 --overhead 30 --threads 8 --concurrency 1 --split holdout --candidate-option "SMP Voting=true" --sprt 0 5
+.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/singular-example --book data/openings.txt --pairs 512 --tc 0:02+0.05 --overhead 30 --threads 1 --concurrency 4 --split calibration --candidate-option "Singular Extensions=true" --sprt 0 5
+.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/voting-example --book data/openings.txt --pairs 128 --tc 0:02+0.05 --overhead 30 --threads 8 --concurrency 1 --split holdout --candidate-option "SMP Voting=true" --sprt 0 5
 ```
 
 Для подбора констант сначала сравнивается **одна** перемена на calibration.

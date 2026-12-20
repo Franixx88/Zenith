@@ -144,9 +144,11 @@ pub fn run(
             result.stats.eval_calls
         );
     }
+    let nps = (total_nodes as f64 / total_time.as_secs_f64().max(0.000_001)) as u64;
     println!(
-        "total nodes={total_nodes} time_us={} nps={}",
-        total_time.as_micros(),
-        (total_nodes as f64 / total_time.as_secs_f64().max(0.000_001)) as u64
+        "total nodes={total_nodes} time_us={} nps={nps}",
+        total_time.as_micros()
     );
+    // Last line in the format OpenBench and similar testers parse.
+    println!("{total_nodes} nodes {nps} nps");
 }

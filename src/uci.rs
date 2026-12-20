@@ -73,7 +73,8 @@ const INTERNAL_NET: &str = "<internal>";
 
 /// `""` or `<empty>`: classical evaluation; `<internal>`: the embedded network;
 /// anything else is a file path. Validation completes before any state changes.
-fn load_eval_file(value: &str) -> Result<Option<Arc<crate::nnue::Network>>, String> {
+/// `zenith bench --eval-file` accepts the same values.
+pub fn load_eval_file(value: &str) -> Result<Option<Arc<crate::nnue::Network>>, String> {
     if value.is_empty() || value.eq_ignore_ascii_case("<empty>") {
         Ok(None)
     } else if value.eq_ignore_ascii_case(INTERNAL_NET) {

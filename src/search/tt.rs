@@ -16,6 +16,24 @@ use std::sync::{
 const WAYS: usize = 4;
 const VALID: u64 = 1 << 50;
 
+// The only unsafe operation outside the NNUE kernels: a cache hint.
+#[allow(unsafe_code)]
+mod hint {
+    #[inline(always)]
+    pub fn prefetch<T>(value: &T) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: PREFETCHT0 is a hint. It never faults, writes nothing and
+        // reads nothing the program observes; SSE is part of x86-64. The
+        // address comes from a live reference.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(value).cast::<i8>());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = value;
+    }
+}
+
 #[repr(C, align(64))]
 #[derive(Default)]
 struct Bucket {
@@ -74,6 +92,14 @@ impl Table {
 
     pub fn clear(&self) {
         self.buckets.iter().for_each(Bucket::clear);
+    }
+
+    /// Starts loading the bucket of `key` into the cache. The search calls it
+    /// as soon as a child's key is known, so the child's probe rarely waits
+    /// for memory. Only a hint: it changes no result.
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        hint::prefetch(&self.buckets[key as usize & self.mask]);
     }
 
     pub fn probe(&self, key: u64) -> Probe {

@@ -2,6 +2,10 @@
 
 Requires python-chess (the NNUE venv already contains it). No engine Elo claim
 is inferred from a small match. Every completed PGN is independently replayed.
+
+The default book is Stefan Pohl's UHO_Lichess_4852_v1.epd (data/books/README.md):
+each match plays a seeded sample of distinct start positions from it. The legacy
+family book data/openings.txt (`--book data/openings.txt`) still works.
 """
 from __future__ import annotations
 
@@ -14,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import subprocess
 import time
@@ -24,6 +29,7 @@ import chess.pgn
 from nnue.awake_time import awake_seconds
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_BOOK = ROOT / "data/books/UHO_Lichess_4852_v1.epd"
 FAULT = re.compile(r"^.*(?:loses on time|disconnect|illegal move|stalls|crash|connection stalls|does not respond).*$", re.M | re.I)
 
 
@@ -120,8 +126,81 @@ def opening_book(source, output, split):
     return count
 
 
-def validate_pgn(path, allow_singletons=False):
-    """Fail closed: faults, incomplete/color-mismatched pairs are not evidence."""
+def epd_board(line):
+    """Board of one EPD line; full FEN lines with move counters are accepted."""
+    fields = line.split(";", 1)[0].split()
+    if len(fields) >= 6 and fields[4].isdigit() and fields[5].isdigit():
+        return chess.Board(" ".join(fields[:6]))
+    return chess.Board.from_epd(line)[0]
+
+
+def epd_book(source, output, count, seed):
+    """Write COUNT distinct start positions drawn from SOURCE with SEED.
+
+    The positions are written in their (seeded) drawing order. A match plays
+    them sequentially, so no opening repeats inside it, and Fastchess never
+    loads the millions of lines of the whole book.
+    """
+    if count < 1:
+        raise ValueError("opening count must be positive")
+
+    def entries(stream):
+        for line in stream:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                yield line
+
+    with source.open(encoding="utf-8-sig") as stream:
+        total = sum(1 for _ in entries(stream))
+    # A few spares cover duplicate or unusable lines of the source.
+    order = random.Random(seed).sample(range(total), min(total, count + count // 8 + 16))
+    wanted = set(order)
+    lines = {}
+    with source.open(encoding="utf-8-sig") as stream:
+        for index, line in enumerate(entries(stream)):
+            if index in wanted:
+                lines[index] = line
+    seen = set()
+    written = []
+    for index in order:
+        board = epd_board(lines[index])
+        key = board.fen(en_passant="legal").rsplit(" ", 2)[0]
+        if not board.is_valid() or board.is_game_over() or key in seen:
+            continue
+        seen.add(key)
+        written.append(board.fen())
+        if len(written) == count:
+            break
+    if not written:
+        raise ValueError("empty opening book")
+    output.write_text("\n".join(written) + "\n", encoding="utf-8", newline="\n")
+    return len(written)
+
+
+def prepare_openings(book, directory, count, seed, split="all", order=None):
+    """Write the openings of one run into DIRECTORY.
+
+    Returns (path, openings written, Fastchess -openings arguments, book plies).
+    An EPD sample is already shuffled and is played in order unless ORDER says
+    otherwise; the legacy family book is shuffled by Fastchess.
+    """
+    if book.suffix.lower() == ".epd":
+        if split != "all":
+            raise ValueError("--split selects families of the legacy book; an EPD book has none")
+        path = directory / "openings.epd"
+        written = epd_book(book, path, count, seed)
+        return path, written, ["-openings", f"file={path}", "format=epd", f"order={order or 'sequential'}"], 0
+    path = directory / "openings.pgn"
+    written = opening_book(book, path, split)
+    return path, written, ["-openings", f"file={path}", "format=pgn", f"order={order or 'random'}", "plies=8"], 8
+
+
+def validate_pgn(path, allow_singletons=False, book_plies=8):
+    """Fail closed: faults, incomplete/color-mismatched pairs are not evidence.
+
+    Both games of a pair start from the same position (FEN tag) and replay the
+    same BOOK_PLIES book moves (8 for the legacy family book, 0 for EPD books).
+    """
     pairs = defaultdict(list)
     reasons = Counter()
     wdl = Counter()
@@ -140,7 +219,7 @@ def validate_pgn(path, allow_singletons=False):
                     errors.append(f"game {games}: illegal move {move}")
                     break
                 board.push(move)
-                if ply < 8:
+                if ply < book_plies:
                     opening.append(move.uci())
             headers = game.headers
             reason = headers.get("Termination", "missing")
@@ -157,17 +236,18 @@ def validate_pgn(path, allow_singletons=False):
             score = 1 if result == "1/2-1/2" else 2 * int((result == "1-0") == (white == "candidate"))
             wdl[{2: "wins", 1: "draws", 0: "losses"}[score]] += 1
             # Fastchess Round is the pair ID; arrival order is concurrent.
-            pairs[headers.get("Round")].append((white, tuple(opening), score))
+            start = headers.get("FEN", chess.STARTING_FEN)
+            pairs[headers.get("Round")].append((white, (start, tuple(opening)), score))
     penta = [0] * 5
     unpaired = []
     paired_wdl = Counter()
     for round_id, pair in pairs.items():
         # A normal SPRT stop cancels games already in flight. Keep their
         # completed partners visible, but only COMPLETE pairs enter evidence.
-        if allow_singletons and len(pair) == 1 and len(pair[0][1]) == 8:
+        if allow_singletons and len(pair) == 1 and len(pair[0][1][1]) == book_plies:
             unpaired.append({"round": round_id, "candidate_white": pair[0][0] == "candidate", "score_halfpoints": pair[0][2]})
             continue
-        if len(pair) != 2 or {g[0] for g in pair} != {"candidate", "baseline"} or pair[0][1] != pair[1][1] or len(pair[0][1]) != 8:
+        if len(pair) != 2 or {g[0] for g in pair} != {"candidate", "baseline"} or pair[0][1] != pair[1][1] or len(pair[0][1][1]) != book_plies:
             errors.append(f"round {round_id}: missing or mismatched color pair")
             continue
         penta[pair[0][2] + pair[1][2]] += 1
@@ -189,6 +269,10 @@ def run(args):
         raise ValueError("Threads * concurrency exceeds logical CPU count")
     if args.sprt and (not all(math.isfinite(n) for n in args.sprt) or args.sprt[0] >= args.sprt[1]):
         raise ValueError("SPRT elo0 must be less than elo1")
+    if not Path(args.book).exists():
+        raise ValueError(f"opening book {args.book} is missing; see data/books/README.md")
+    if Path(args.book).suffix.lower() == ".epd" and args.split != "all":
+        raise ValueError("--split selects families of the legacy book; an EPD book has none")
     binaries = [Path(p).resolve(strict=True) for p in (args.candidate, args.baseline, args.fastchess)]
     book = Path(args.book).resolve(strict=True)
     output = Path(args.output).resolve()
@@ -199,7 +283,7 @@ def run(args):
               "SyzygyPath": "<empty>"}
     settings = [common | options(args.candidate_option), common | options(args.baseline_option)]
     preflights = [preflight(binary, setting, getattr(args, "external_engines", False)) for binary, setting in zip(binaries, settings)]
-    count = opening_book(book, output / "openings.pgn", args.split)
+    openings, count, opening_args, book_plies = prepare_openings(book, output, args.pairs, args.seed, args.split)
     argv = [str(binaries[2])]
     for name, binary, prechecked in zip(("candidate", "baseline"), binaries, preflights):
         argv += ["-engine", f"cmd={binary}", f"name={name}"]
@@ -209,8 +293,7 @@ def run(args):
         argv += [f"option.{key}={value}" for key, value in setting.items()]
     argv += ["-each", f"tc={args.tc}", "timemargin=100", "proto=uci",
              "-rounds", str(args.pairs), "-repeat", "-concurrency", str(args.concurrency),
-             "-openings", f"file={output / 'openings.pgn'}", "format=pgn", "order=random", "plies=8",
-             "-srand", str(args.seed), "-output", "format=fastchess", "-report", "penta=true",
+             *opening_args, "-srand", str(args.seed), "-output", "format=fastchess", "-report", "penta=true",
              "-pgnout", f"file={output / 'games.pgn'}", "notation=san", "nodes=true", "append=false",
              "-config", f"outname={output / 'fastchess.json'}", "-scoreinterval", "8", "-ratinginterval", "8"]
     if args.nodes:
@@ -224,13 +307,16 @@ def run(args):
                 "args": vars(args), "engines": preflights, "logical_cpus": os.cpu_count(),
                 "platform": platform.platform(), "processor": platform.processor(),
                 "python_version": platform.python_version(),
-                "sha256": {str(p): sha256(p) for p in [*binaries, book, output / "openings.pgn"]},
-                "openings": count, "python_chess": chess.__version__,
+                "sha256": {str(p): sha256(p) for p in [*binaries, book, openings]},
+                "openings": count, "book_plies": book_plies, "python_chess": chess.__version__,
                 "runner_sha256": sha256(__file__), "tablebases": "disabled",
                 "workspace_source_sha256": {str(p.relative_to(ROOT)): sha256(p) for p in source_files},
                 "source_note": "Workspace snapshot for provenance; binary hashes identify the actual tested engines."}
     (output / "runner.py").write_bytes(Path(__file__).read_bytes())
-    (output / "openings-source.txt").write_bytes(book.read_bytes())
+    if book_plies:
+        # The small family book is kept whole; an EPD book is identified by its
+        # hash above and its sample is the openings file itself.
+        (output / "openings-source.txt").write_bytes(book.read_bytes())
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"Running {args.pairs} pairs, Threads={args.threads}, concurrency={args.concurrency}: {output}", flush=True)
     start = awake_seconds()
@@ -257,7 +343,7 @@ def run(args):
     decision = sprt_decision(log_text, bool(args.sprt))
     faults = FAULT.findall(log_text)
     normal_sprt_stop = bool(args.sprt) and decision in {"H0", "H1"} and process.returncode == 0 and not faults and aborted is None
-    validation = validate_pgn(output / "games.pgn", allow_singletons=normal_sprt_stop) if (output / "games.pgn").exists() else {"valid": False, "errors": ["no PGN"]}
+    validation = validate_pgn(output / "games.pgn", allow_singletons=normal_sprt_stop, book_plies=book_plies) if (output / "games.pgn").exists() else {"valid": False, "errors": ["no PGN"]}
     valid = validation["valid"] and process.returncode == 0 and not faults and aborted is None
     reported_penta = re.findall(r"Ptnml\(0-2\): \[([\d, ]+)\]", log_text)
     if not reported_penta or [int(n) for n in reported_penta[-1].split(",")] != validation.get("pentanomial"):
@@ -281,7 +367,8 @@ def main():
     parser.add_argument("baseline")
     parser.add_argument("output")
     parser.add_argument("--fastchess", default=str(ROOT / "target/fastchess/fastchess-windows-x86-64/fastchess.exe"))
-    parser.add_argument("--book", default=str(ROOT / "data/openings.txt"))
+    parser.add_argument("--book", default=str(DEFAULT_BOOK),
+                        help="EPD book (default UHO, a seeded sample per match) or the legacy data/openings.txt")
     parser.add_argument("--pairs", type=int, default=128, help="hard cap, two games per pair")
     parser.add_argument("--tc", default="0:02+0.05")
     parser.add_argument("--nodes", type=int, help="optional fixed nodes per move in addition to clocks")
@@ -293,7 +380,8 @@ def main():
     parser.add_argument("--external-engines", action="store_true",
                         help="allow missing Threads=1, Move Overhead and disabled SyzygyPath; Hash and explicit engine options remain required")
     parser.add_argument("--seed", type=int, default=20261026)
-    parser.add_argument("--split", choices=["all", "calibration", "holdout"], default="all")
+    parser.add_argument("--split", choices=["all", "calibration", "holdout"], default="all",
+                        help="families of the legacy book only")
     parser.add_argument("--candidate-option", action="append", default=[])
     parser.add_argument("--baseline-option", action="append", default=[])
     parser.add_argument("--sprt", type=float, nargs=2, metavar=("ELO0", "ELO1"))
