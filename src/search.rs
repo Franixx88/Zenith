@@ -1,9 +1,10 @@
 //! Iterative deepening, PVS, quiescence, and a bounded transposition table.
 //!
-//! TT scores require a matching reversible-history fingerprint and halfmove
-//! clock. Board hashes alone cannot safely cache repetition or 50-move results.
-//! Hash moves can still order moves across different histories. Like ordinary
-//! Zobrist keys, the context fingerprint has a theoretical collision risk.
+//! TT entries match on the position key alone, so a stored score knows
+//! nothing of the history that leads to a repetition. Before the table is
+//! read, `upcoming_repetition` asks whether the side to move can step back
+//! into an earlier position; if so the node is worth at least a draw. Stored
+//! scores are not used once the fifty-move clock reaches 90.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1351,6 +1352,46 @@ impl Context<'_> {
         false
     }
 
+    /// Whether the side to move has one quiet move back into a position of
+    /// this game or line, a draw under the rules of `is_draw`: inside the
+    /// tree one earlier occurrence suffices, at or before the root the
+    /// position must already have occurred twice. A stored score cannot see
+    /// this, because table entries do not depend on how the position arose.
+    /// Positions reached by one reversible move differ from the current one
+    /// by an odd number of plies, during which the opponent's moves cancel.
+    fn upcoming_repetition(&self, board: &Board, key: u64, ply: usize) -> bool {
+        let current = self.path.len() - 1;
+        let floor = self
+            .repetition_floor
+            .max(current.saturating_sub(usize::from(board.halfmove_clock)));
+        if current < floor + 3 {
+            return false;
+        }
+        let side = Board::side_key();
+        // Key change of the opponent's moves since `index`, side keys removed.
+        let mut opponent = key ^ self.path[current - 1] ^ side;
+        let mut index = current - 1;
+        while index >= floor + 2 {
+            opponent ^= self.path[index - 1] ^ self.path[index - 2] ^ side;
+            index -= 2;
+            if opponent != 0 || !board.reversible_move_changes_key_by(key ^ self.path[index]) {
+                continue;
+            }
+            if index > current - ply {
+                return true;
+            }
+            let target = self.path[index];
+            let mut earlier = index;
+            while earlier >= floor + 2 {
+                earlier -= 2;
+                if self.path[earlier] == target {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn negamax(
         &mut self,
         board: &Board,
@@ -1420,6 +1461,23 @@ impl Context<'_> {
         if alpha >= beta {
             return Some(alpha);
         }
+        // With a move back into an earlier position this node is worth at
+        // least a draw, whatever the table says. Results below are raised to
+        // it; stored bounds keep what the searched moves proved. A singular
+        // probe excludes a move, possibly that one, so it does not count.
+        let floor = if ply != 0
+            && alpha < 0
+            && self.excluded[ply].is_none()
+            && self.upcoming_repetition(board, key, ply)
+        {
+            if beta <= 0 {
+                return Some(0);
+            }
+            alpha = 0;
+            0
+        } else {
+            -INFINITY
+        };
         let original_alpha = alpha;
         let requested_depth = depth;
         self.stats.tt_probes += 1;
@@ -1446,7 +1504,7 @@ impl Context<'_> {
                     self.pv[ply].push(mv);
                 }
                 self.stats.tt_cutoffs += 1;
-                return Some(score);
+                return Some(score.max(floor));
             }
         }
         let hash = hash_move.and_then(|mv| board.hash_child(mv).map(|child| (mv, child)));
@@ -1515,7 +1573,7 @@ impl Context<'_> {
         // The ply cap is a safety bound for pathological checking sequences.
         // Legal terminal positions above are still scored exactly at the cap.
         if ply >= MAX_PLY - 1 {
-            return Some(self.evaluate(board, ply));
+            return Some(self.evaluate(board, ply).max(floor));
         }
         let policy = Selectivity {
             depth,
@@ -2055,7 +2113,7 @@ impl Context<'_> {
             }
             self.stats.correction_updates += 1;
         }
-        Some(best_score)
+        Some(best_score.max(floor))
     }
 
     /// Same-position excluded-move search. The excluded node neither reads nor
@@ -2168,6 +2226,17 @@ impl Context<'_> {
                 0
             });
         }
+        // Quiet moves are not searched here, so a move back into an earlier
+        // position is known only from this check; see `node_typed`.
+        let floor = if alpha < 0 && self.upcoming_repetition(board, key, ply) {
+            if beta <= 0 {
+                return Some(0);
+            }
+            alpha = 0;
+            0
+        } else {
+            -INFINITY
+        };
         // Terminal positions return before any store, so a stored bound always
         // belongs to a position with a legal move. Probe before that check.
         self.stats.q_tt_probes += 1;
@@ -2181,7 +2250,7 @@ impl Context<'_> {
                 || (entry.bound == Bound::Upper && score <= alpha)
             {
                 self.stats.q_tt_cutoffs += 1;
-                return Some(score);
+                return Some(score.max(floor));
             }
         }
         // Check evasions remain complete. Outside check, generate tactics only;
@@ -2194,7 +2263,7 @@ impl Context<'_> {
             });
         }
         if ply >= MAX_PLY - 1 {
-            return Some(self.evaluate(board, ply));
+            return Some(self.evaluate(board, ply).max(floor));
         }
         let stand_pat = if in_check {
             -INFINITY
@@ -2278,7 +2347,7 @@ impl Context<'_> {
             Bound::Upper
         };
         self.store_quiescence(key, ply, best_score, best_move, bound);
-        Some(best_score)
+        Some(best_score.max(floor))
     }
 
     fn store_quiescence(
@@ -3382,6 +3451,83 @@ mod tests {
         ctx.path = vec![root, x, a, y, a];
         ctx.repetition_floor = 3;
         assert!(!ctx.is_draw(&board, a, 4));
+    }
+
+    /// White shuffles Ra2-a4, Black Rh7-g7: A, B, C, D, then A again.
+    fn rook_shuffle() -> [Board; 4] {
+        [
+            "1k6/pp5r/8/8/8/8/R4PPP/1NB3K1 w - - 10 30",
+            "1k6/pp5r/8/8/R7/8/5PPP/1NB3K1 b - - 11 30",
+            "1k6/pp4r1/8/8/R7/8/5PPP/1NB3K1 w - - 12 31",
+            "1k6/pp4r1/8/8/8/8/R4PPP/1NB3K1 b - - 13 31",
+        ]
+        .map(|fen| Board::from_fen(fen).unwrap())
+    }
+
+    #[test]
+    fn upcoming_repetition_finds_one_move_back_into_the_game() {
+        let [a, b, c, d] = rook_shuffle();
+        let [a, c, d, b_key] = [a.hash(), c.hash(), d.hash(), b.hash()];
+        let mut search = classic_search(1);
+        let limits = Limits::default();
+        let mut ctx = null_context(&mut search, &limits, b);
+        // Black at B can play Rg7 back into C while White's a2-a4 and a4-a2
+        // cancel. Inside the tree once is enough.
+        ctx.path = vec![1, c, d, a, b_key];
+        assert!(ctx.upcoming_repetition(&b, b_key, 4));
+        // C at the root itself would be only its second occurrence.
+        assert!(!ctx.upcoming_repetition(&b, b_key, 3));
+        // Before the root it needs an earlier occurrence: then Rg7 is threefold.
+        ctx.path = vec![c, d, a, b_key, c, d, a, b_key];
+        assert!(ctx.upcoming_repetition(&b, b_key, 1));
+        ctx.path = vec![1, 2, a, b_key, c, d, a, b_key];
+        assert!(!ctx.upcoming_repetition(&b, b_key, 1));
+        // White did not come back (D replaced): no single move restores C.
+        ctx.path = vec![1, c, 2, a, b_key];
+        assert!(!ctx.upcoming_repetition(&b, b_key, 4));
+        // A null move or an irreversible move closes the window.
+        ctx.path = vec![1, c, d, a, b_key];
+        ctx.repetition_floor = 2;
+        assert!(!ctx.upcoming_repetition(&b, b_key, 4));
+        ctx.repetition_floor = 0;
+        let mut fresh = b;
+        fresh.halfmove_clock = 2;
+        assert!(!ctx.upcoming_repetition(&fresh, b_key, 4));
+        // An occupied destination is a capture, not a step back.
+        let blocked = Board::from_fen("1k6/pp4Pr/8/8/R7/8/5PPP/1NB3K1 b - - 11 30").unwrap();
+        assert!(!ctx.upcoming_repetition(&blocked, b_key, 4));
+    }
+
+    #[test]
+    fn a_stored_score_does_not_hide_a_threefold_the_opponent_can_claim() {
+        // The game Zenith drew at +1.94: a score for B stored without history
+        // said White was winning; with this history Black answers a2-a4 with
+        // Rg7, the third C. Only that root move is searched.
+        let [a, b, c, d] = rook_shuffle();
+        let a4 = a.parse_uci_move("a2a4").unwrap();
+        let limits = Limits {
+            depth: Some(4),
+            searchmoves: Some(vec![a4]),
+            ..Limits::default()
+        };
+        let mut search = classic_search(1);
+        let fresh = search.search(
+            a,
+            &[],
+            limits.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(fresh.score > 300, "{}", fresh.score);
+        let history = [c, d, a, b, c, d, a].map(|board| board.hash());
+        let repeated = search.search(
+            a,
+            &history,
+            limits,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert_eq!(repeated.score, 0);
     }
 
     #[test]

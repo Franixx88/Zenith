@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+mod cuckoo;
 mod magic;
 mod move_list;
 mod see;
@@ -627,6 +628,11 @@ impl Board {
         let king = self.bitboard(color, Piece::King);
         debug_assert_eq!(king.count_ones(), 1);
         self.is_attacked(king.trailing_zeros() as u8, color.other())
+    }
+
+    /// The part of `hash()` that every move, null moves included, toggles.
+    pub(crate) const fn side_key() -> u64 {
+        ZOBRIST[768]
     }
 
     /// Deterministic position key, excluding move counters. An en passant target is
