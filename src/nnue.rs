@@ -1,9 +1,11 @@
 //! Zenith NNUE: legacy 256-lane v1/v2 and mirrored, layered 512-lane v3.
 //! Two perspectives, scalar reference and runtime AVX2 integer inference.
-//! Search can load validated models; no trained network is bundled.
-//! Without an EvalFile the playing evaluator remains classical.
+//! Search can load validated models. A build embeds the network named in
+//! `networks/default-net.txt` when its weights are present (see build.rs);
+//! without one the playing evaluator remains classical.
 
 use crate::board::{Board, Color, Piece};
+use std::sync::{Arc, OnceLock};
 
 mod format;
 pub mod v3;
@@ -11,6 +13,21 @@ pub mod v3;
 #[allow(unsafe_code)]
 mod kernels;
 pub use format::{FILE_BYTES, FORMAT_VERSION, FORMAT_VERSION_V2, V2_FILE_BYTES};
+
+/// File name of the network embedded at build time; empty when none was.
+pub const EMBEDDED_NAME: &str = env!("ZENITH_NET_NAME");
+const EMBEDDED_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.znnue"));
+
+/// The embedded network, validated once per process. `None` when the build
+/// had no weights; `Some(Err)` would mean corrupt embedded bytes.
+pub fn embedded() -> Option<Result<Arc<Network>, String>> {
+    static NETWORK: OnceLock<Option<Result<Arc<Network>, String>>> = OnceLock::new();
+    NETWORK
+        .get_or_init(|| {
+            (!EMBEDDED_BYTES.is_empty()).then(|| Network::from_bytes(EMBEDDED_BYTES).map(Arc::new))
+        })
+        .clone()
+}
 
 pub const INPUTS: usize = 768;
 pub const HIDDEN: usize = 256;

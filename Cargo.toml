@@ -29,3 +29,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 all = "warn"
+
+[features]
+# Lists every search parameter as a UCI option for SPSA tuning.
+tune = []

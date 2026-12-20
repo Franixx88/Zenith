@@ -129,7 +129,7 @@ fn null_exclusion_and_cancelled_branches_leave_parent_accumulators_exact() {
         );
         assert_eq!(result.is_some(), budget.is_none());
         assert!(ctx.null_probes > 0);
-        assert!(!ctx.null_active && !ctx.pruning_suppressed);
+        assert!(ctx.null_child.is_none() && !ctx.pruning_suppressed);
         assert_eq!(
             ctx.raw_evaluate(&board, 1),
             network.evaluate_reference(&board)
@@ -464,7 +464,7 @@ fn tt_pv_protects_a_nonpv_node_from_static_fail_high() {
 }
 
 #[test]
-fn modern_exclusion_prunes_descendants_without_learning_or_publishing_the_excluded_node() {
+fn modern_exclusion_prunes_descendants_without_publishing_the_excluded_node() {
     let board = Board::startpos();
     let mut search = Search::new(1);
     let limits = Limits::default();
@@ -481,19 +481,7 @@ fn modern_exclusion_prunes_descendants_without_learning_or_publishing_the_exclud
             .iter()
             .all(|e| !e.valid || e.key != board.hash())
     );
-    assert!(
-        ctx.search
-            .history
-            .iter()
-            .flatten()
-            .flatten()
-            .all(|&v| v == 0)
-    );
-    assert!(ctx.search.continuation.iter().flatten().all(|&v| v == 0));
-    assert!(ctx.search.correction.iter().all(|&v| v == 0));
-    assert!(ctx.search.killers.iter().flatten().all(Option::is_none));
-    assert_eq!(ctx.null_probes, 0);
-    assert!(ctx.excluded[1].is_none() && ctx.verification_root.is_none());
+    assert!(ctx.excluded[1].is_none() && ctx.null_child.is_none());
     assert!(!ctx.pruning_suppressed);
     assert_eq!(ctx.path, vec![board.hash()]);
 }
@@ -523,6 +511,6 @@ fn clear_singularity_can_use_two_plies_but_never_exceeds_the_line_budget() {
     assert!(ctx.stats.singular_verification_nodes > 0);
     assert!(ctx.stats.singular_double_extensions > 0);
     assert!(ctx.stats.max_main_ply <= 10);
-    assert!(ctx.verification_root.is_none() && ctx.excluded[1].is_none());
+    assert!(ctx.excluded[1].is_none());
     assert_eq!(ctx.path, vec![board.hash()]);
 }

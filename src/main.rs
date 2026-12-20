@@ -20,7 +20,7 @@ fn run() -> Result<(), String> {
             let mut depth = 6;
             let mut lmr = true;
             let mut see_ordering = true;
-            let mut advanced_history = false;
+            let mut advanced_history = zenith::search::DEFAULT_ADVANCED_HISTORY;
             let mut null_pruning = zenith::search::DEFAULT_NULL_PRUNING;
             let mut pruning = true;
             let mut enhancements = true;

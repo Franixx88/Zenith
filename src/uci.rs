@@ -68,9 +68,40 @@ fn info(info: SearchInfo) {
     ));
 }
 
+/// EvalFile value that selects the network embedded at build time.
+const INTERNAL_NET: &str = "<internal>";
+
+/// `""` or `<empty>`: classical evaluation; `<internal>`: the embedded network;
+/// anything else is a file path. Validation completes before any state changes.
+fn load_eval_file(value: &str) -> Result<Option<Arc<crate::nnue::Network>>, String> {
+    if value.is_empty() || value.eq_ignore_ascii_case("<empty>") {
+        Ok(None)
+    } else if value.eq_ignore_ascii_case(INTERNAL_NET) {
+        crate::nnue::embedded()
+            .ok_or_else(|| "NNUE: this build has no embedded network".to_owned())?
+            .map(Some)
+    } else {
+        Ok(Some(Arc::new(crate::nnue::Network::load(value)?)))
+    }
+}
+
+/// `ZENITH_EVALFILE` when set (including `<empty>`), otherwise the embedded
+/// network if this build has one.
+fn startup_eval_file() -> String {
+    std::env::var("ZENITH_EVALFILE").unwrap_or_else(|_| {
+        if crate::nnue::embedded().is_some() {
+            INTERNAL_NET.into()
+        } else {
+            "<empty>".into()
+        }
+    })
+}
+
 struct Engine {
     network: Option<Arc<crate::nnue::Network>>,
     eval_file: String,
+    /// EvalFile in effect at startup, reported as the UCI default.
+    default_eval_file: String,
     use_nnue: bool,
     board: Board,
     history: Vec<u64>,
@@ -97,6 +128,18 @@ struct Engine {
 
 impl Engine {
     fn new() -> Self {
+        Self::with_eval_file(&startup_eval_file())
+    }
+
+    fn with_eval_file(eval_file: &str) -> Self {
+        let (network, eval_file) = match load_eval_file(eval_file) {
+            Ok(Some(network)) => (Some(network), eval_file.to_owned()),
+            Ok(None) => (None, "<empty>".to_owned()),
+            Err(error) => {
+                emit(&format!("info string automatic NNUE load failed: {error}"));
+                (None, "<empty>".to_owned())
+            }
+        };
         let board = Board::startpos();
         let mut default_syzygy_path = crate::syzygy::Syzygy::default_path();
         let syzygy = match crate::syzygy::Syzygy::load(&default_syzygy_path) {
@@ -112,9 +155,11 @@ impl Engine {
         let mut search = Search::new(DEFAULT_HASH_MB);
         search.set_threads(DEFAULT_THREADS);
         search.set_syzygy(syzygy.clone(), 7, 1);
+        search.set_network(network.clone());
         Self {
-            network: None,
-            eval_file: "<empty>".into(),
+            network,
+            default_eval_file: eval_file.clone(),
+            eval_file,
             use_nnue: true,
             board,
             history: vec![board.hash()],
@@ -173,7 +218,11 @@ impl Engine {
                 "info string evaluation NNUE v{} backend {:?} EvalFile {}",
                 network.format_version(),
                 network.backend(),
-                self.eval_file
+                if self.eval_file.eq_ignore_ascii_case(INTERNAL_NET) {
+                    format!("{INTERNAL_NET} {}", crate::nnue::EMBEDDED_NAME)
+                } else {
+                    self.eval_file.clone()
+                }
             ));
         } else {
             emit("info string evaluation classical");
@@ -228,11 +277,7 @@ impl Engine {
             "evalfile" => {
                 // Validate and read BEFORE touching the current search/model.
                 // A missing, corrupt or incompatible file is an atomic failure.
-                let network = if value.is_empty() || value.eq_ignore_ascii_case("<empty>") {
-                    None
-                } else {
-                    Some(Arc::new(crate::nnue::Network::load(&value)?))
-                };
+                let network = load_eval_file(&value)?;
                 self.stop_search();
                 self.eval_file = if network.is_some() {
                     value
@@ -437,20 +482,13 @@ impl Engine {
                         .set_smp_voting(enabled);
                 }
             }
-            "rfp margin" | "futility margin" | "nmp base reduction" | "lmr divisor" => {
-                let number = value
-                    .parse::<u16>()
-                    .map_err(|_| "search parameter requires a nonnegative integer")?;
+            other
+                if SearchParameters::OPTIONS
+                    .iter()
+                    .any(|(uci, ..)| uci.eq_ignore_ascii_case(other)) =>
+            {
                 let mut parameters = self.parameters;
-                match name.as_str() {
-                    "rfp margin" => parameters.rfp_margin = i32::from(number),
-                    "futility margin" => parameters.futility_margin = i32::from(number),
-                    "nmp base reduction" => {
-                        parameters.nmp_base_reduction =
-                            i16::try_from(number).map_err(|_| "NMP Base Reduction must be 2..5")?
-                    }
-                    _ => parameters.lmr_divisor = number,
-                }
+                parameters.set(other, &value)?;
                 parameters.validate()?;
                 self.stop_search();
                 self.search
@@ -535,7 +573,10 @@ impl Engine {
                 emit(&format!("id name Zenith {}", env!("CARGO_PKG_VERSION")));
                 emit("id author Zenith contributors");
                 emit("option name Hash type spin default 16 min 1 max 1024");
-                emit("option name EvalFile type string default <empty>");
+                emit(&format!(
+                    "option name EvalFile type string default {}",
+                    self.default_eval_file
+                ));
                 emit("option name Use NNUE type check default true");
                 emit(&format!(
                     "option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}"
@@ -566,23 +607,13 @@ impl Engine {
                 emit(&format!(
                     "option name SMP Voting type check default {DEFAULT_SMP_VOTING}"
                 ));
-                let parameters = SearchParameters::default();
-                emit(&format!(
-                    "option name RFP Margin type spin default {} min 40 max 300",
-                    parameters.rfp_margin
-                ));
-                emit(&format!(
-                    "option name Futility Margin type spin default {} min 40 max 300",
-                    parameters.futility_margin
-                ));
-                emit(&format!(
-                    "option name NMP Base Reduction type spin default {} min 2 max 5",
-                    parameters.nmp_base_reduction
-                ));
-                emit(&format!(
-                    "option name LMR Divisor type spin default {} min 150 max 600",
-                    parameters.lmr_divisor
-                ));
+                for &(name, default, min, max) in SearchParameters::OPTIONS {
+                    if cfg!(feature = "tune") || SearchParameters::PUBLIC.contains(&name) {
+                        emit(&format!(
+                            "option name {name} type spin default {default} min {min} max {max}"
+                        ));
+                    }
+                }
                 emit("uciok");
             }
             "isready" => emit("readyok"),
@@ -783,7 +814,7 @@ mod tests {
 
     #[test]
     fn null_option_survives_hash_resize_and_new_game() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         let board = Board::from_fen(crate::bench::POSITIONS[3].1).unwrap();
         for enabled in [true, false] {
             engine
@@ -848,8 +879,44 @@ mod tests {
     }
 
     #[test]
+    fn internal_eval_file_selects_the_embedded_network_or_fails_atomically() {
+        let mut engine = Engine::with_eval_file("<empty>");
+        assert!(engine.network.is_none());
+        let result = engine.command("setoption name EvalFile value <internal>");
+        let started = Engine::with_eval_file("<internal>");
+        match crate::nnue::embedded() {
+            Some(network) => {
+                let network = network.expect("embedded network must be valid");
+                assert!(result.is_ok());
+                assert!(
+                    engine
+                        .network
+                        .as_ref()
+                        .is_some_and(|n| Arc::ptr_eq(n, &network))
+                );
+                assert_eq!(engine.eval_file, "<internal>");
+                assert_eq!(started.default_eval_file, "<internal>");
+                assert!(started.network.is_some());
+                assert!(!crate::nnue::EMBEDDED_NAME.is_empty());
+            }
+            None => {
+                assert!(result.is_err());
+                assert!(engine.network.is_none());
+                assert_eq!(started.default_eval_file, "<empty>");
+                assert!(started.network.is_none());
+                assert!(crate::nnue::EMBEDDED_NAME.is_empty());
+            }
+        }
+        engine
+            .command("setoption name EvalFile value <empty>")
+            .unwrap();
+        assert!(engine.network.is_none());
+        assert_eq!(engine.eval_file, "<empty>");
+    }
+
+    #[test]
     fn experimental_controls_validate_and_survive_hash_and_newgame() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         for command in [
             "setoption name Threads value 1",
             "setoption name Singular Extensions value true",
@@ -883,7 +950,8 @@ mod tests {
                 rfp_margin: 100,
                 futility_margin: 140,
                 nmp_base_reduction: 4,
-                lmr_divisor: 275
+                lmr_divisor: 275,
+                ..SearchParameters::default()
             }
         );
         let mut reference = Search::new(1);
@@ -917,7 +985,7 @@ mod tests {
 
     #[test]
     fn multipv_is_validated_and_preserved_across_hash_and_newgame() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         for command in [
             "setoption name Threads value 1",
             "setoption name MultiPV value 4",
@@ -986,7 +1054,7 @@ mod tests {
 
     #[test]
     fn smp_and_syzygy_options_validate_and_survive_reset() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         engine.command("setoption name Threads value 3").unwrap();
         engine
             .command("setoption name SyzygyProbeLimit value 5")

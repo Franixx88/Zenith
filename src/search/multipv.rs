@@ -44,6 +44,7 @@ impl Context<'_> {
             if self.should_stop(true) {
                 break;
             }
+            self.root_depth = usize::from(depth);
             let mut remaining = roots.clone();
             let mut lines = Vec::with_capacity(count);
             for rank in 0..count {
@@ -52,7 +53,11 @@ impl Context<'_> {
                     .variations
                     .get(rank)
                     .map_or(result.score, |line| line.score);
-                let mut window = if depth >= 4 { 35 } else { INFINITY };
+                let mut window = if depth >= 4 {
+                    self.search.parameters.aspiration_window
+                } else {
+                    INFINITY
+                };
                 let mut alpha = if window == INFINITY {
                     -INFINITY
                 } else {
