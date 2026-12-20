@@ -212,9 +212,6 @@ pub struct SearchStats {
     pub correction_updates: u64,
     pub probcut_probes: u64,
     pub probcut_cutoffs: u64,
-    /// Unfinished iterations whose proven root move replaced the last
-    /// completed iteration's choice.
-    pub partial_iterations: u64,
     pub max_main_ply: usize,
 }
 
@@ -761,7 +758,6 @@ impl Search {
             nodes: 0,
             pending_nodes: 0,
             path,
-            root_effort: vec![0; root_moves.len()],
             root_moves,
             pv: (0..MAX_PLY).map(|_| PvLine::default()).collect(),
             prior: [None; MAX_PLY],
@@ -859,20 +855,10 @@ impl Search {
             } else {
                 result.score + window
             };
-            // Best root line proven inside an unfinished iteration: a root move
-            // enters pv[0] only after its full-window score beat every move
-            // searched before it, the previous best move first.
-            let mut partial: Option<Vec<Move>> = None;
             let completed_score = loop {
                 let Some(score) = context.negamax(&board, i16::from(depth), 0, alpha, beta) else {
-                    if !context.pv[0].is_empty() {
-                        partial = Some(context.pv[0].to_vec());
-                    }
                     break None;
                 };
-                if score >= beta && !context.pv[0].is_empty() {
-                    partial = Some(context.pv[0].to_vec());
-                }
                 if score <= alpha || score >= beta {
                     window = (window * 2).min(INFINITY);
                     if window == INFINITY {
@@ -886,16 +872,7 @@ impl Search {
                 }
                 break Some(score);
             };
-            let Some(score) = completed_score else {
-                if let Some(pv) = partial
-                    && pv.first().is_some_and(|mv| context.root_moves.contains(mv))
-                {
-                    context.stats.partial_iterations += 1;
-                    result.best_move = pv.first().copied();
-                    result.pv = pv;
-                }
-                break;
-            };
+            let Some(score) = completed_score else { break };
             let pv = context.pv[0].to_vec();
             let best = pv.first().copied().or(fallback);
             stable_iterations = if best == result.best_move {
@@ -931,17 +908,12 @@ impl Search {
             if depth >= 3
                 && let Some(soft) = limits.soft_time
             {
-                let mut adjusted = soft_budget(
+                let adjusted = soft_budget(
                     soft,
                     stable_iterations,
                     score_drop,
                     context.root_moves.len() == 1,
                 );
-                if depth >= 5
-                    && let Some(share) = context.best_move_share(result.best_move)
-                {
-                    adjusted = adjusted.mul_f64(effort_scale(share));
-                }
                 if context.start.elapsed() >= adjusted {
                     break;
                 }
@@ -1012,8 +984,7 @@ impl SearchStats {
             iir,
             correction_updates,
             probcut_probes,
-            probcut_cutoffs,
-            partial_iterations
+            probcut_cutoffs
         );
         self.max_main_ply = self.max_main_ply.max(other.max_main_ply);
     }
@@ -1048,9 +1019,6 @@ struct Context<'a> {
     pending_nodes: u64,
     path: Vec<u64>,
     root_moves: Vec<Move>,
-    /// Nodes spent under each root move (same order as `root_moves`) over the
-    /// whole search; empty when the caller does not track root effort.
-    root_effort: Vec<u64>,
     pv: Vec<PvLine>,
     prior: [Option<Played>; MAX_PLY],
     static_evals: [Option<i32>; MAX_PLY],
@@ -1072,12 +1040,6 @@ impl Context<'_> {
     /// Near the fifty-move boundary a stored score may ignore a forced draw.
     fn tt_scores_allowed(&self, board: &Board, ply: usize) -> bool {
         self.tt_writes_allowed(ply) && board.halfmove_clock < 90
-    }
-    /// Share of this worker's nodes spent under `mv` at the root so far.
-    fn best_move_share(&self, mv: Option<Move>) -> Option<f64> {
-        let index = self.root_moves.iter().position(|&root| Some(root) == mv)?;
-        let effort = *self.root_effort.get(index)?;
-        (self.nodes > 0).then(|| effort as f64 / self.nodes as f64)
     }
     fn snapshot_stats(&self) -> SearchStats {
         let mut stats = self.stats.clone();
@@ -1889,7 +1851,6 @@ impl Context<'_> {
             };
             self.prior[ply] = Some(Played::new(board, mv));
             self.path.push(next_key);
-            let nodes_before = self.nodes;
             let child = if number == 0 {
                 self.node_typed(
                     &next,
@@ -1997,12 +1958,6 @@ impl Context<'_> {
                 }
             };
             self.path.pop();
-            if ply == 0
-                && let Some(index) = self.root_moves.iter().position(|&root| root == mv)
-                && let Some(effort) = self.root_effort.get_mut(index)
-            {
-                *effort += self.nodes - nodes_before;
-            }
             let score = child?;
             number += 1;
             if score > best_score {
@@ -2434,13 +2389,6 @@ fn soft_budget(base: Duration, stable: u32, score_drop: i32, forced: bool) -> Du
     }
 }
 
-/// Soft-budget multiplier from the best move's share of root nodes. A move
-/// that absorbs nearly all effort is rarely overturned; a contested root,
-/// where alternatives needed deep refutations, deserves more time.
-fn effort_scale(best_share: f64) -> f64 {
-    ((1.5 - best_share) * 1.4).clamp(0.5, 2.0)
-}
-
 fn score_to_tt(score: i32, ply: usize) -> i32 {
     if score >= crate::syzygy::TB_WIN_SCORE - MAX_PLY as i32 {
         score + ply as i32
@@ -2702,7 +2650,6 @@ mod tests {
             pending_nodes: 0,
             path: vec![board.hash()],
             root_moves: board.legal_moves(),
-            root_effort: Vec::new(),
             pv: (0..MAX_PLY).map(|_| PvLine::default()).collect(),
             prior: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
@@ -2733,7 +2680,6 @@ mod tests {
             pending_nodes: 0,
             path: vec![board.hash()],
             root_moves: board.legal_moves(),
-            root_effort: Vec::new(),
             pv: (0..MAX_PLY).map(|_| PvLine::default()).collect(),
             prior: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
@@ -3167,54 +3113,6 @@ mod tests {
         assert!(soft_budget(base, 3, 0, false) < base);
         assert!(soft_budget(base, 0, 100, false) > base);
         assert!(soft_budget(base, 0, 0, true) < base);
-    }
-
-    #[test]
-    fn root_effort_scale_is_bounded_and_rewards_contested_roots() {
-        assert!(effort_scale(0.95) < 1.0);
-        assert!(effort_scale(0.3) > 1.0);
-        for share in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let scale = effort_scale(share);
-            assert!((0.5..=2.0).contains(&scale));
-            assert!(effort_scale(share + 0.01) <= scale);
-        }
-    }
-
-    #[test]
-    fn unfinished_iterations_only_publish_a_legal_proven_root_line() {
-        let fens = [
-            "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3",
-            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
-        ];
-        let mut adopted = 0;
-        for fen in fens {
-            let board = Board::from_fen(fen).unwrap();
-            for nodes in [700, 3_000, 11_000, 40_000] {
-                let mut search = Search::new(1);
-                let result = search.search(
-                    board,
-                    &[],
-                    Limits {
-                        nodes: Some(nodes),
-                        ..Limits::default()
-                    },
-                    Arc::new(AtomicBool::new(false)),
-                    |_| {},
-                );
-                adopted += result.stats.partial_iterations;
-                assert_eq!(result.pv.first().copied(), result.best_move);
-                let mut position = board;
-                for &mv in &result.pv {
-                    assert!(position.legal_moves().contains(&mv), "{fen} {nodes}");
-                    position = position.make_move(mv);
-                }
-            }
-        }
-        assert!(
-            adopted > 0,
-            "node limits should interrupt some improving iteration"
-        );
     }
 
     #[test]
