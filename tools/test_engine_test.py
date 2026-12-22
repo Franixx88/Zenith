@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import chess.pgn
-from engine_test import (epd_book, opening_book, options, prepare_openings, validate_pgn,
+from engine_test import (complete_rounds, epd_book, opening_book, options, prepare_openings, validate_pgn,
                          sprt_decision, preflight)
 
 
@@ -117,6 +117,21 @@ class EvidenceGate(unittest.TestCase):
             self.assertIn("order=sequential", arguments)
             with self.assertRaises(ValueError):
                 prepare_openings(source, Path(directory), 3, 1, split="holdout")
+
+    def test_resume_keeps_the_unbroken_run_of_complete_rounds(self):
+        def game(number, white, result):
+            black = "baseline" if white == "candidate" else "candidate"
+            return (f'[Event "x"]\n[Round "{number}"]\n[White "{white}"]\n[Black "{black}"]\n'
+                    f'[Result "{result}"]\n\n1. e4 {{+0.10/8}} e5 {{x}} {result}\n\n')
+        played = [game(1, "candidate", "1-0"), game(2, "candidate", "1/2-1/2"), game(1, "baseline", "0-1"),
+                  game(2, "baseline", "1-0"), game(4, "candidate", "1-0"), game(4, "baseline", "0-1"),
+                  game(3, "candidate", "1-0")]
+        truncated = '[Event "x"]\n[Round "3"]\n[White "baseline"]\n[Result "0-1"]\n\n1. e4 {+0.1'
+        text, kept, stats, dropped = complete_rounds("".join(played) + truncated)
+        self.assertEqual((kept, dropped), (2, 4))
+        self.assertEqual(text, "".join(played[:4]))
+        self.assertEqual({key: value for key, value in stats.items() if value},
+                         {"wins": 2, "losses": 1, "draws": 1, "penta_WW": 1, "penta_LD": 1})
 
     def test_options_do_not_override_shared_resources(self):
         for item in ["Threads=8", "Hash=256", "SyzygyPath=local", "a", "=2"]:

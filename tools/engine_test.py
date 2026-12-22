@@ -6,6 +6,9 @@ is inferred from a small match. Every completed PGN is independently replayed.
 The default book is Stefan Pohl's UHO_Lichess_4852_v1.epd (data/books/README.md):
 each match plays a seeded sample of distinct start positions from it. The legacy
 family book data/openings.txt (`--book data/openings.txt`) still works.
+
+A match cut short (power loss, reboot) continues with `--resume MATCH_DIR`:
+the recorded binaries, networks and openings must be unchanged.
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ import platform
 import random
 import re
 import subprocess
+import sys
 import time
 
 import chess
@@ -260,6 +264,90 @@ def validate_pgn(path, allow_singletons=False, book_plies=8):
             "terminations": dict(reasons), "errors": errors, "valid": not errors}
 
 
+def complete_rounds(text):
+    """Split a possibly truncated PGN into what a resumed match may keep.
+
+    Returns (kept text, rounds kept, Fastchess statistics, games dropped).
+    Fastchess restarts at the round after the number of counted pairs, so only
+    rounds 1..K with both games finished are kept. The cut depends on round
+    numbers alone, never on results.
+    """
+    starts = [match.start() for match in re.finditer(r"^\[Event ", text, re.M)]
+    rounds = defaultdict(list)
+    for begin, end in zip(starts, starts[1:] + [len(text)]):
+        game = text[begin:end].strip()
+        headers = dict(re.findall(r'^\[(\w+) "([^"]*)"\]', game, re.M))
+        result = headers.get("Result")
+        if (result in {"1-0", "0-1", "1/2-1/2"} and game.split()[-1] == result
+                and headers.get("Round", "").isdigit() and "\0" not in game):
+            score = 1 if result == "1/2-1/2" else 2 * int((result == "1-0") == (headers.get("White") == "candidate"))
+            rounds[int(headers["Round"])].append((score, begin, game))
+    kept = 0
+    while len(rounds.get(kept + 1, ())) == 2:
+        kept += 1
+    names = {(2, 2): "WW", (1, 2): "WD", (0, 2): "WL", (1, 1): "DD", (0, 1): "LD", (0, 0): "LL"}
+    stats = {"wins": 0, "losses": 0, "draws": 0} | {f"penta_{name}": 0 for name in names.values()}
+    games = []
+    for number in range(1, kept + 1):
+        pair = rounds[number]
+        stats["penta_" + names[tuple(sorted(game[0] for game in pair))]] += 1
+        for score, begin, game in pair:
+            stats[{2: "wins", 1: "draws", 0: "losses"}[score]] += 1
+            games.append((begin, game))
+    kept_text = "".join(game + "\n\n" for _, game in sorted(games))
+    return kept_text, kept, stats, len(starts) - len(games)
+
+
+def write_durably(path, text):
+    """Replace PATH in one step, so a power cut leaves the old or the new file."""
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8", newline="\n") as target:
+        target.write(text)
+        target.flush()
+        os.fsync(target.fileno())
+    os.replace(temporary, path)
+
+
+def resume(directory):
+    """Continue an interrupted match in its own directory."""
+    output = Path(directory).resolve(strict=True)
+    if (output / "summary.json").exists():
+        raise ValueError(f"{output} already has a summary; the match is over")
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    changed = [path for path, digest in manifest["sha256"].items() if not Path(path).exists() or sha256(path) != digest]
+    if changed:
+        raise ValueError(f"changed since the match started: {changed}")
+    args = argparse.Namespace(**manifest["args"])
+    config_path, pgn_path = output / "fastchess.json", output / "games.pgn"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if config["opening"]["order"] != 1:
+        raise ValueError("only matches that play their openings in order can be resumed")
+    log_path = output / "fastchess.log"
+    if (decided := sprt_decision(log_path.read_text(encoding="utf-8", errors="replace"), True)) != "inconclusive":
+        raise ValueError(f"the interrupted match had already accepted {decided}")
+    original = pgn_path.read_bytes()
+    text, kept, stats, dropped = complete_rounds(original.decode("utf-8-sig", errors="replace"))
+    resumes = manifest.setdefault("resumes", [])
+    (output / f"games-before-resume-{len(resumes) + 1}.pgn").write_bytes(original)
+    # Windows refuses to replace a file Fastchess still has open, so a match
+    # that is in fact running stops here.
+    write_durably(pgn_path, text)
+    # A game lost on time or by a crash is unexplained by its final board. Games
+    # that are dropped are played again, so a fault of the shutdown itself in
+    # the old log does not matter.
+    if kept and not (checked := validate_pgn(pgn_path, book_plies=manifest["book_plies"]))["valid"]:
+        raise ValueError(f"the games played so far are not valid evidence: {checked['errors'][:3]}")
+    config["stats"] = {"candidate vs baseline": stats}
+    write_durably(config_path, json.dumps(config, indent=4))
+    resumes.append({"utc": datetime.now(timezone.utc).isoformat(), "pairs_kept": kept,
+                    "games_dropped": dropped, "runner_sha256": sha256(__file__)})
+    write_durably(output / "manifest.json", json.dumps(manifest, indent=2))
+    os.environ["ZENITH_SYZYGY_PATH"] = "<empty>"
+    print(f"Resuming after {kept} pairs ({dropped} unpaired or unfinished games dropped): {output}", flush=True)
+    argv = [args.fastchess, "-config", f"file={config_path}", f"outname={config_path}", "stats=true"]
+    return play(args, argv, output, manifest["book_plies"], log_start=log_path.stat().st_size)
+
+
 def run(args):
     if args.pairs < 1 or args.threads < 1 or args.concurrency < 1 or args.hash < 1:
         raise ValueError("pairs/threads/concurrency/hash must be positive")
@@ -319,16 +407,32 @@ def run(args):
         (output / "openings-source.txt").write_bytes(book.read_bytes())
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"Running {args.pairs} pairs, Threads={args.threads}, concurrency={args.concurrency}: {output}", flush=True)
+    return play(args, argv, output, book_plies)
+
+
+def play(args, argv, output, book_plies, log_start=0):
+    """Run Fastchess to its end, then check the PGN and write summary.json.
+
+    LOG_START is the length of the log a resumed match already has; faults and
+    the decision are read from what Fastchess writes after it.
+    """
+    log_path = output / "fastchess.log"
+
+    def read_log():
+        with log_path.open("rb") as source:
+            source.seek(log_start)
+            return source.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+
     start = awake_seconds()
     wall_start = time.monotonic()
     aborted = None
-    with (output / "fastchess.log").open("w", encoding="utf-8") as log:
+    with log_path.open("ab" if log_start else "wb") as log:
         process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
         try:
             while process.poll() is None:
                 time.sleep(1)
                 elapsed = int(awake_seconds() - start)
-                current_log = (output / "fastchess.log").read_text(encoding="utf-8", errors="replace")
+                current_log = read_log()
                 if FAULT.search(current_log) or elapsed >= args.timeout:
                     aborted = "engine/protocol fault" if FAULT.search(current_log) else "wall-clock limit"
                     terminate_tree(process)
@@ -339,7 +443,7 @@ def run(args):
             # Terminate the tournament and both engine children on Windows.
             terminate_tree(process)
             raise
-    log_text = (output / "fastchess.log").read_text(encoding="utf-8", errors="replace")
+    log_text = read_log()
     decision = sprt_decision(log_text, bool(args.sprt))
     faults = FAULT.findall(log_text)
     normal_sprt_stop = bool(args.sprt) and decision in {"H0", "H1"} and process.returncode == 0 and not faults and aborted is None
@@ -362,6 +466,8 @@ def run(args):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--resume":
+        return resume(sys.argv[2])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate")
     parser.add_argument("baseline")
