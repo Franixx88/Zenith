@@ -1,8 +1,8 @@
 //! Embeds the default NNUE into the binary. The network is the file named by
 //! the `ZENITH_NET` environment variable, or the first non-comment line of
-//! `networks/default-net.txt` (a file name inside `networks/`). Weights stay
-//! out of Git; without them the build succeeds and the engine starts with
-//! the classical evaluation.
+//! `networks/default-net.txt` (a file name inside `networks/`). If
+//! that file is missing, the build succeeds and the engine starts with the
+//! classical evaluation.
 use std::env;
 use std::fs;
 use std::path::PathBuf;

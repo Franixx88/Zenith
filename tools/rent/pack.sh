@@ -2,7 +2,7 @@
 # Pack everything a rented box needs into target/rent/zenith-rent.tar.gz:
 # the committed tree (git archive HEAD), the working copy of tools/rent and
 # tools/engine_test.py, the candidate patches in target/rent/patches and the
-# v1 network (networks/*.znnue are not tracked by git). Nothing is pushed.
+# v1 network. Nothing is pushed.
 #   bash tools/rent/pack.sh
 #   scp target/rent/zenith-rent.tar.gz box:   then on the box:
 #   mkdir zenith && tar -xzf zenith-rent.tar.gz -C zenith && bash zenith/tools/rent/setup.sh
