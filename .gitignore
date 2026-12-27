@@ -23,4 +23,5 @@ __pycache__/
 *.onnx
 *.exe
 *.dll
+/.claude/settings.local.json
 /data/books/*.epd

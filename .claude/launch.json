@@ -1,0 +1,24 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "match-viewer",
+      "runtimeExecutable": ".venv-nnue/Scripts/python.exe",
+      "runtimeArgs": [
+        "tools/match_viewer.py"
+      ],
+      "port": 8765
+    },
+    {
+      "name": "analysis-board",
+      "runtimeExecutable": ".venv-nnue/Scripts/python.exe",
+      "runtimeArgs": [
+        "analysis/server.py",
+        "--port",
+        "8767",
+        "--no-save"
+      ],
+      "port": 8767
+    }
+  ]
+}
