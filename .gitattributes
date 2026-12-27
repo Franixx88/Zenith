@@ -2,6 +2,7 @@
 *.cmd text eol=crlf
 *.pgn whitespace=-blank-at-eof
 *.binpack -text
+*.znnue -text
 *.png -text
 *.jpg -text
 *.ico -text

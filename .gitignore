@@ -18,6 +18,7 @@ __pycache__/
 *.rtbw
 *.rtbz
 *.znnue
+!/networks/zenith-v3-722026ff1a6c.znnue
 *.pt
 *.pth
 *.onnx
