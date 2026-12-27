@@ -1384,7 +1384,7 @@ impl Context<'_> {
             if opponent != 0 || !board.reversible_move_changes_key_by(key ^ self.path[index]) {
                 continue;
             }
-            if index > current - ply {
+            if index + ply > current {
                 return true;
             }
             let target = self.path[index];
