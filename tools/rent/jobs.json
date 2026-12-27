@@ -1,0 +1,26 @@
+{
+  "defaults": {
+    "tc": "0:08+0.08",
+    "threads": 1,
+    "hash": 16,
+    "concurrency": 8,
+    "pairs": 10000,
+    "sprt": [0, 5],
+    "timeout": 86400,
+    "seed": 20261206,
+    "options": ["EvalFile={root}/networks/zenith-v1-1c7c79756c6e.znnue"]
+  },
+  "jobs": [
+    {"name": "unblock-nohist-vs-base", "candidate": "unblock-nohist", "baseline": "base"},
+    {"name": "hist-vs-base", "candidate": "hist", "baseline": "base"},
+    {"name": "unblock-vs-base", "candidate": "unblock", "baseline": "base"},
+    {"name": "lmr-vs-base", "candidate": "lmr", "baseline": "base"},
+    {"name": "prune-vs-base", "candidate": "prune", "baseline": "base"},
+    {"name": "context-vs-base", "candidate": "base", "baseline": "base",
+     "candidate_options": ["Context Histories=true"]},
+    {"name": "lmr-vs-unblock", "candidate": "lmr", "baseline": "unblock",
+     "requires": {"unblock-vs-base": "H1"}},
+    {"name": "prune-vs-lmr", "candidate": "prune", "baseline": "lmr",
+     "requires": {"lmr-vs-base": "H1"}}
+  ]
+}
