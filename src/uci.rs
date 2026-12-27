@@ -15,6 +15,32 @@ use crate::search::{
 const DEFAULT_HASH_MB: usize = 16;
 const DEFAULT_THREADS: usize = 8;
 
+#[derive(Default)]
+struct InfoThrottle {
+    last: Option<(std::time::Instant, u8)>,
+}
+impl InfoThrottle {
+    fn allow(&mut self, depth: u8, rank: usize, timed: bool, now: std::time::Instant) -> bool {
+        if !timed {
+            return true;
+        }
+        if rank != 1 {
+            // MultiPV reports are a coherent completed-depth batch. Admit all
+            // its ranks together, or suppress the entire intermediate batch.
+            return self.last.is_some_and(|(_, accepted)| accepted == depth);
+        }
+        if self
+            .last
+            .is_none_or(|(last, _)| now.duration_since(last) >= Duration::from_millis(50))
+        {
+            self.last = Some((now, depth));
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn emit(message: &str) {
     let mut output = io::stdout().lock();
     let _ = writeln!(output, "{message}");
@@ -42,9 +68,41 @@ fn info(info: SearchInfo) {
     ));
 }
 
+/// EvalFile value that selects the network embedded at build time.
+const INTERNAL_NET: &str = "<internal>";
+
+/// `""` or `<empty>`: classical evaluation; `<internal>`: the embedded network;
+/// anything else is a file path. Validation completes before any state changes.
+/// `zenith bench --eval-file` accepts the same values.
+pub fn load_eval_file(value: &str) -> Result<Option<Arc<crate::nnue::Network>>, String> {
+    if value.is_empty() || value.eq_ignore_ascii_case("<empty>") {
+        Ok(None)
+    } else if value.eq_ignore_ascii_case(INTERNAL_NET) {
+        crate::nnue::embedded()
+            .ok_or_else(|| "NNUE: this build has no embedded network".to_owned())?
+            .map(Some)
+    } else {
+        Ok(Some(Arc::new(crate::nnue::Network::load(value)?)))
+    }
+}
+
+/// `ZENITH_EVALFILE` when set (including `<empty>`), otherwise the embedded
+/// network if this build has one.
+fn startup_eval_file() -> String {
+    std::env::var("ZENITH_EVALFILE").unwrap_or_else(|_| {
+        if crate::nnue::embedded().is_some() {
+            INTERNAL_NET.into()
+        } else {
+            "<empty>".into()
+        }
+    })
+}
+
 struct Engine {
     network: Option<Arc<crate::nnue::Network>>,
     eval_file: String,
+    /// EvalFile in effect at startup, reported as the UCI default.
+    default_eval_file: String,
     use_nnue: bool,
     board: Board,
     history: Vec<u64>,
@@ -57,6 +115,7 @@ struct Engine {
     pruning: bool,
     enhancements: bool,
     modern: bool,
+    context_histories: bool,
     singular: bool,
     smp_voting: bool,
     parameters: SearchParameters,
@@ -70,6 +129,18 @@ struct Engine {
 
 impl Engine {
     fn new() -> Self {
+        Self::with_eval_file(&startup_eval_file())
+    }
+
+    fn with_eval_file(eval_file: &str) -> Self {
+        let (network, eval_file) = match load_eval_file(eval_file) {
+            Ok(Some(network)) => (Some(network), eval_file.to_owned()),
+            Ok(None) => (None, "<empty>".to_owned()),
+            Err(error) => {
+                emit(&format!("info string automatic NNUE load failed: {error}"));
+                (None, "<empty>".to_owned())
+            }
+        };
         let board = Board::startpos();
         let mut default_syzygy_path = crate::syzygy::Syzygy::default_path();
         let syzygy = match crate::syzygy::Syzygy::load(&default_syzygy_path) {
@@ -85,9 +156,11 @@ impl Engine {
         let mut search = Search::new(DEFAULT_HASH_MB);
         search.set_threads(DEFAULT_THREADS);
         search.set_syzygy(syzygy.clone(), 7, 1);
+        search.set_network(network.clone());
         Self {
-            network: None,
-            eval_file: "<empty>".into(),
+            network,
+            default_eval_file: eval_file.clone(),
+            eval_file,
             use_nnue: true,
             board,
             history: vec![board.hash()],
@@ -100,6 +173,7 @@ impl Engine {
             pruning: true,
             enhancements: true,
             modern: DEFAULT_MODERN_SEARCH,
+            context_histories: false,
             singular: DEFAULT_SINGULAR,
             smp_voting: DEFAULT_SMP_VOTING,
             parameters: SearchParameters::default(),
@@ -118,6 +192,7 @@ impl Engine {
         search.set_pruning(self.pruning);
         search.set_enhancements(self.enhancements);
         search.set_modern_search(self.modern);
+        search.set_context_histories(self.context_histories);
         search.set_singular_extensions(self.singular);
         search.set_smp_voting(self.smp_voting);
         search
@@ -144,7 +219,11 @@ impl Engine {
                 "info string evaluation NNUE v{} backend {:?} EvalFile {}",
                 network.format_version(),
                 network.backend(),
-                self.eval_file
+                if self.eval_file.eq_ignore_ascii_case(INTERNAL_NET) {
+                    format!("{INTERNAL_NET} {}", crate::nnue::EMBEDDED_NAME)
+                } else {
+                    self.eval_file.clone()
+                }
             ));
         } else {
             emit("info string evaluation classical");
@@ -199,11 +278,7 @@ impl Engine {
             "evalfile" => {
                 // Validate and read BEFORE touching the current search/model.
                 // A missing, corrupt or incompatible file is an atomic failure.
-                let network = if value.is_empty() || value.eq_ignore_ascii_case("<empty>") {
-                    None
-                } else {
-                    Some(Arc::new(crate::nnue::Network::load(&value)?))
-                };
+                let network = load_eval_file(&value)?;
                 self.stop_search();
                 self.eval_file = if network.is_some() {
                     value
@@ -376,6 +451,18 @@ impl Engine {
                     .expect("idle search")
                     .set_modern_search(enabled);
             }
+            "context histories" => {
+                let enabled = value
+                    .to_ascii_lowercase()
+                    .parse::<bool>()
+                    .map_err(|_| "Context Histories must be true or false")?;
+                self.stop_search();
+                self.context_histories = enabled;
+                self.search
+                    .as_mut()
+                    .expect("idle search")
+                    .set_context_histories(enabled);
+            }
             "singular extensions" | "smp voting" => {
                 let enabled = value
                     .to_ascii_lowercase()
@@ -396,20 +483,13 @@ impl Engine {
                         .set_smp_voting(enabled);
                 }
             }
-            "rfp margin" | "futility margin" | "nmp base reduction" | "lmr divisor" => {
-                let number = value
-                    .parse::<u16>()
-                    .map_err(|_| "search parameter requires a nonnegative integer")?;
+            other
+                if SearchParameters::OPTIONS
+                    .iter()
+                    .any(|(uci, ..)| uci.eq_ignore_ascii_case(other)) =>
+            {
                 let mut parameters = self.parameters;
-                match name.as_str() {
-                    "rfp margin" => parameters.rfp_margin = i32::from(number),
-                    "futility margin" => parameters.futility_margin = i32::from(number),
-                    "nmp base reduction" => {
-                        parameters.nmp_base_reduction =
-                            i16::try_from(number).map_err(|_| "NMP Base Reduction must be 2..5")?
-                    }
-                    _ => parameters.lmr_divisor = number,
-                }
+                parameters.set(other, &value)?;
                 parameters.validate()?;
                 self.stop_search();
                 self.search
@@ -424,7 +504,9 @@ impl Engine {
     }
 
     fn go(&mut self, tokens: &[&str]) -> Result<(), String> {
-        let limits = parse_go(tokens, &self.board, self.overhead_ms)?;
+        let received = std::time::Instant::now();
+        let mut limits = parse_go(tokens, &self.board, self.overhead_ms)?;
+        limits.started_at = Some(received);
         self.stop_search();
         self.evaluation_status();
         self.stop = Arc::new(AtomicBool::new(false));
@@ -437,8 +519,16 @@ impl Engine {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let infinite = limits.infinite;
+                let timed = limits.movetime.is_some();
+                let mut throttle = InfoThrottle::default();
                 let start = std::time::Instant::now();
-                let result = search.search(board, &history, limits, Arc::clone(&stop), info);
+                let result = search.search(board, &history, limits, Arc::clone(&stop), |message| {
+                    // Keep analysis unrestricted, but avoid flooding the GUI
+                    // pipe on clocked moves that finish many shallow depths.
+                    if throttle.allow(message.depth, message.multipv, timed, std::time::Instant::now()) {
+                        info(message);
+                    }
+                });
                 if result.variations.is_empty() { info(SearchInfo { multipv: 1, depth: result.depth, score: result.score,
                     nodes: result.nodes, elapsed: start.elapsed(), pv: result.pv.clone(),
                     tbhits: result.stats.tb_hits }); } else {
@@ -484,7 +574,10 @@ impl Engine {
                 emit(&format!("id name Zenith {}", env!("CARGO_PKG_VERSION")));
                 emit("id author Zenith contributors");
                 emit("option name Hash type spin default 16 min 1 max 1024");
-                emit("option name EvalFile type string default <empty>");
+                emit(&format!(
+                    "option name EvalFile type string default {}",
+                    self.default_eval_file
+                ));
                 emit("option name Use NNUE type check default true");
                 emit(&format!(
                     "option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}"
@@ -505,6 +598,7 @@ impl Engine {
                 ));
                 emit("option name Selective Pruning type check default true");
                 emit("option name Search Enhancements type check default true");
+                emit("option name Context Histories type check default false");
                 emit(&format!(
                     "option name Modern Search type check default {DEFAULT_MODERN_SEARCH}"
                 ));
@@ -514,23 +608,13 @@ impl Engine {
                 emit(&format!(
                     "option name SMP Voting type check default {DEFAULT_SMP_VOTING}"
                 ));
-                let parameters = SearchParameters::default();
-                emit(&format!(
-                    "option name RFP Margin type spin default {} min 40 max 300",
-                    parameters.rfp_margin
-                ));
-                emit(&format!(
-                    "option name Futility Margin type spin default {} min 40 max 300",
-                    parameters.futility_margin
-                ));
-                emit(&format!(
-                    "option name NMP Base Reduction type spin default {} min 2 max 5",
-                    parameters.nmp_base_reduction
-                ));
-                emit(&format!(
-                    "option name LMR Divisor type spin default {} min 150 max 600",
-                    parameters.lmr_divisor
-                ));
+                for &(name, default, min, max) in SearchParameters::OPTIONS {
+                    if cfg!(feature = "tune") || SearchParameters::PUBLIC.contains(&name) {
+                        emit(&format!(
+                            "option name {name} type spin default {default} min {min} max {max}"
+                        ));
+                    }
+                }
                 emit("uciok");
             }
             "isready" => emit("readyok"),
@@ -713,8 +797,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clocked_info_throttle_keeps_multipv_batches_together() {
+        let mut throttle = InfoThrottle::default();
+        let start = std::time::Instant::now();
+        for rank in 1..=3 {
+            assert!(throttle.allow(1, rank, true, start));
+        }
+        for rank in 1..=3 {
+            assert!(!throttle.allow(2, rank, true, start + Duration::from_millis(10)));
+        }
+        for rank in 1..=3 {
+            assert!(throttle.allow(3, rank, true, start + Duration::from_millis(60)));
+        }
+        assert!(throttle.allow(4, 1, false, start + Duration::from_millis(61)));
+        assert!(throttle.allow(4, 2, false, start + Duration::from_millis(61)));
+    }
+
+    #[test]
     fn null_option_survives_hash_resize_and_new_game() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         let board = Board::from_fen(crate::bench::POSITIONS[3].1).unwrap();
         for enabled in [true, false] {
             engine
@@ -779,12 +880,49 @@ mod tests {
     }
 
     #[test]
+    fn internal_eval_file_selects_the_embedded_network_or_fails_atomically() {
+        let mut engine = Engine::with_eval_file("<empty>");
+        assert!(engine.network.is_none());
+        let result = engine.command("setoption name EvalFile value <internal>");
+        let started = Engine::with_eval_file("<internal>");
+        match crate::nnue::embedded() {
+            Some(network) => {
+                let network = network.expect("embedded network must be valid");
+                assert!(result.is_ok());
+                assert!(
+                    engine
+                        .network
+                        .as_ref()
+                        .is_some_and(|n| Arc::ptr_eq(n, &network))
+                );
+                assert_eq!(engine.eval_file, "<internal>");
+                assert_eq!(started.default_eval_file, "<internal>");
+                assert!(started.network.is_some());
+                assert!(!crate::nnue::EMBEDDED_NAME.is_empty());
+            }
+            None => {
+                assert!(result.is_err());
+                assert!(engine.network.is_none());
+                assert_eq!(started.default_eval_file, "<empty>");
+                assert!(started.network.is_none());
+                assert!(crate::nnue::EMBEDDED_NAME.is_empty());
+            }
+        }
+        engine
+            .command("setoption name EvalFile value <empty>")
+            .unwrap();
+        assert!(engine.network.is_none());
+        assert_eq!(engine.eval_file, "<empty>");
+    }
+
+    #[test]
     fn experimental_controls_validate_and_survive_hash_and_newgame() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         for command in [
             "setoption name Threads value 1",
             "setoption name Singular Extensions value true",
             "setoption name SMP Voting value true",
+            "setoption name Context Histories value true",
             "setoption name RFP Margin value 100",
             "setoption name Futility Margin value 140",
             "setoption name NMP Base Reduction value 4",
@@ -797,6 +935,7 @@ mod tests {
         for command in [
             "setoption name Singular Extensions value maybe",
             "setoption name SMP Voting value yes",
+            "setoption name Context Histories value yes",
             "setoption name RFP Margin value 0",
             "setoption name Futility Margin value 301",
             "setoption name NMP Base Reduction value 65535",
@@ -805,18 +944,21 @@ mod tests {
             assert!(engine.command(command).is_err(), "{command}");
         }
         assert!(engine.singular && engine.smp_voting);
+        assert!(engine.context_histories);
         assert_eq!(
             engine.parameters,
             SearchParameters {
                 rfp_margin: 100,
                 futility_margin: 140,
                 nmp_base_reduction: 4,
-                lmr_divisor: 275
+                lmr_divisor: 275,
+                ..SearchParameters::default()
             }
         );
         let mut reference = Search::new(1);
         reference.set_singular_extensions(true);
         reference.set_smp_voting(true);
+        reference.set_context_histories(true);
         reference.set_parameters(engine.parameters).unwrap();
         let limits = Limits {
             depth: Some(5),
@@ -844,7 +986,7 @@ mod tests {
 
     #[test]
     fn multipv_is_validated_and_preserved_across_hash_and_newgame() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         for command in [
             "setoption name Threads value 1",
             "setoption name MultiPV value 4",
@@ -913,7 +1055,7 @@ mod tests {
 
     #[test]
     fn smp_and_syzygy_options_validate_and_survive_reset() {
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_eval_file("<empty>");
         engine.command("setoption name Threads value 3").unwrap();
         engine
             .command("setoption name SyzygyProbeLimit value 5")

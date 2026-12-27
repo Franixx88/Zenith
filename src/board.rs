@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+mod cuckoo;
+mod magic;
 mod move_list;
 mod see;
 pub(crate) use move_list::{EMPTY_MOVE, MAX_MOVES, MoveList};
@@ -95,6 +97,9 @@ impl fmt::Display for Move {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Board {
     pieces: [[u64; 6]; 2],
+    // Square-indexed mirror of `pieces` for O(1) piece_at: 0 is empty,
+    // otherwise square_code(color, piece). Updated wherever `pieces` changes.
+    squares: [u8; 64],
     // Piece placement and castling. The public side field and legal en passant
     // are incorporated by hash(), so changing the public side cannot stale it.
     position_key: u64,
@@ -125,6 +130,7 @@ impl Board {
         }
         let mut board = Self {
             pieces: [[0; 6]; 2],
+            squares: [0; 64],
             position_key: 0,
             side_to_move: match fields[1] {
                 "w" => Color::White,
@@ -176,6 +182,7 @@ impl Board {
                     };
                     let square = (7 - fen_rank as u8) * 8 + file;
                     board.pieces[color.index()][piece.index()] |= bit(square);
+                    board.squares[square as usize] = square_code(color, piece);
                     file += 1;
                 }
                 if file > 8 {
@@ -321,18 +328,11 @@ impl Board {
         self.pieces[color.index()][piece.index()]
     }
 
+    #[inline]
     pub fn piece_at(&self, square: u8) -> Option<(Color, Piece)> {
-        if square >= 64 {
-            return None;
-        }
-        for color in [Color::White, Color::Black] {
-            for piece in PIECES {
-                if self.bitboard(color, piece) & bit(square) != 0 {
-                    return Some((color, piece));
-                }
-            }
-        }
-        None
+        self.squares
+            .get(square as usize)
+            .and_then(|&code| DECODE[code as usize])
     }
 
     pub fn legal_moves(&self) -> Vec<Move> {
@@ -350,7 +350,72 @@ impl Board {
 
     /// Exact existence check; stop checking legality after the first legal move.
     pub fn has_legal_move(&self) -> bool {
-        self.first_legal().is_some()
+        self.has_free_move() || self.first_legal().is_some()
+    }
+
+    /// Sufficient, never necessary: outside check, any non-en-passant move of
+    /// a man that does not shield its king from an enemy slider is legal.
+    /// Shields are over-approximated, which only sends more positions to the
+    /// exact path. Costs a few table reads instead of generation and a copy.
+    fn has_free_move(&self) -> bool {
+        let color = self.side_to_move;
+        let enemy = color.other();
+        let own = self.occupied_by(color);
+        let occupied = own | self.occupied_by(enemy);
+        let king_bit = self.bitboard(color, Piece::King);
+        let king = king_bit.trailing_zeros() as u8;
+        let queens = self.bitboard(enemy, Piece::Queen);
+        let straight = queens | self.bitboard(enemy, Piece::Rook);
+        let diagonal = queens | self.bitboard(enemy, Piece::Bishop);
+        let rook_view = sliding_attacks(king, occupied, &ORTHOGONALS);
+        let bishop_view = sliding_attacks(king, occupied, &DIAGONALS);
+        if (rook_view & straight) | (bishop_view & diagonal) != 0
+            || PAWN_ATTACKS[color.index()][king as usize] & self.bitboard(enemy, Piece::Pawn) != 0
+            || KNIGHT_ATTACKS[king as usize] & self.bitboard(enemy, Piece::Knight) != 0
+        {
+            return false;
+        }
+        // Own men next to the king on a line where removing them reveals an
+        // enemy slider of that line's kind. All of them count as shields.
+        let mut shields = 0;
+        let rook_guards = rook_view & own;
+        if sliding_attacks(king, occupied ^ rook_guards, &ORTHOGONALS) & !rook_view & straight != 0
+        {
+            shields |= rook_guards;
+        }
+        let bishop_guards = bishop_view & own;
+        if sliding_attacks(king, occupied ^ bishop_guards, &DIAGONALS) & !bishop_view & diagonal
+            != 0
+        {
+            shields |= bishop_guards;
+        }
+        let free = own & !shields & !king_bit;
+        let targets = !own & !self.bitboard(enemy, Piece::King);
+        let pawns = self.bitboard(color, Piece::Pawn) & free;
+        let pushes = if color == Color::White {
+            pawns << 8
+        } else {
+            pawns >> 8
+        };
+        if pushes & !occupied != 0 {
+            return true;
+        }
+        let mut knights = self.bitboard(color, Piece::Knight) & free;
+        while knights != 0 {
+            if KNIGHT_ATTACKS[pop_lsb(&mut knights) as usize] & targets != 0 {
+                return true;
+            }
+        }
+        for piece in [Piece::Queen, Piece::Rook, Piece::Bishop] {
+            let mut sliders = self.bitboard(color, piece) & free;
+            while sliders != 0 {
+                let from = pop_lsb(&mut sliders);
+                if self.piece_attacks(piece, color, from) & targets != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn first_legal(&self) -> Option<(Move, Self)> {
@@ -468,6 +533,7 @@ impl Board {
         debug_assert!(mv.from < 64 && mv.to < 64);
         let captured = self.piece_at(mv.to);
         next.pieces[color.index()][piece.index()] &= !bit(mv.from);
+        next.squares[mv.from as usize] = 0;
         if let Some((captured_color, captured_piece)) = captured {
             debug_assert_eq!(captured_color, enemy);
             debug_assert_ne!(captured_piece, Piece::King);
@@ -480,8 +546,11 @@ impl Board {
                 mv.to + 8
             };
             next.pieces[enemy.index()][Piece::Pawn.index()] &= !bit(victim);
+            next.squares[victim as usize] = 0;
         }
-        next.pieces[color.index()][mv.promotion.unwrap_or(piece).index()] |= bit(mv.to);
+        let placed = mv.promotion.unwrap_or(piece);
+        next.pieces[color.index()][placed.index()] |= bit(mv.to);
+        next.squares[mv.to as usize] = square_code(color, placed);
         if piece == Piece::King {
             next.castling &= match color {
                 Color::White => !(WHITE_KING_SIDE | WHITE_QUEEN_SIDE),
@@ -495,6 +564,8 @@ impl Board {
                 };
                 next.pieces[color.index()][Piece::Rook.index()] &= !bit(rook_from);
                 next.pieces[color.index()][Piece::Rook.index()] |= bit(rook_to);
+                next.squares[rook_from as usize] = 0;
+                next.squares[rook_to as usize] = square_code(color, Piece::Rook);
             }
         }
         // Moving from, or capturing on, a rook home square permanently loses its right.
@@ -557,6 +628,11 @@ impl Board {
         let king = self.bitboard(color, Piece::King);
         debug_assert_eq!(king.count_ones(), 1);
         self.is_attacked(king.trailing_zeros() as u8, color.other())
+    }
+
+    /// The part of `hash()` that every move, null moves included, toggles.
+    pub(crate) const fn side_key() -> u64 {
+        ZOBRIST[768]
     }
 
     /// Deterministic position key, excluding move counters. An en passant target is
@@ -869,6 +945,25 @@ const fn bit(square: u8) -> u64 {
     1u64 << square
 }
 
+const fn square_code(color: Color, piece: Piece) -> u8 {
+    1 + color as u8 * 6 + piece as u8
+}
+
+const DECODE: [Option<(Color, Piece)>; 13] = {
+    let mut table = [None; 13];
+    let mut index = 0;
+    while index < 12 {
+        let color = if index < 6 {
+            Color::White
+        } else {
+            Color::Black
+        };
+        table[index + 1] = Some((color, PIECES[index % 6]));
+        index += 1;
+    }
+    table
+};
+
 fn piece_key(color: Color, piece: Piece, square: u8) -> u64 {
     ZOBRIST[(color.index() * 6 + piece.index()) * 64 + square as usize]
 }
@@ -900,52 +995,13 @@ fn add_pawn_move(moves: &mut MoveList, from: u8, to: u8) {
 const DIAGONALS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
 const ORTHOGONALS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
-const fn generate_rays(directions: &[(i8, i8); 4]) -> [[u64; 64]; 4] {
-    let mut rays = [[0; 64]; 4];
-    let mut direction = 0;
-    while direction < 4 {
-        let mut square = 0;
-        while square < 64 {
-            let mut file = (square % 8) as i8 + directions[direction].0;
-            let mut rank = (square / 8) as i8 + directions[direction].1;
-            while file >= 0 && file < 8 && rank >= 0 && rank < 8 {
-                rays[direction][square] |= bit((rank * 8 + file) as u8);
-                file += directions[direction].0;
-                rank += directions[direction].1;
-            }
-            square += 1;
-        }
-        direction += 1;
-    }
-    rays
-}
-
-static BISHOP_RAYS: [[u64; 64]; 4] = generate_rays(&DIAGONALS);
-static ROOK_RAYS: [[u64; 64]; 4] = generate_rays(&ORTHOGONALS);
-
-#[inline]
+#[inline(always)]
 fn sliding_attacks(square: u8, occupied: u64, directions: &[(i8, i8); 4]) -> u64 {
-    let rays = if directions == &DIAGONALS {
-        &BISHOP_RAYS
+    if directions == &DIAGONALS {
+        magic::bishop(square, occupied)
     } else {
-        &ROOK_RAYS
-    };
-    let mut attacks = 0;
-    for (direction, &(df, dr)) in directions.iter().enumerate() {
-        let ray = rays[direction][square as usize];
-        let blockers = ray & occupied;
-        attacks |= if blockers == 0 {
-            ray
-        } else {
-            let nearest = if df + 8 * dr > 0 {
-                blockers.trailing_zeros()
-            } else {
-                63 - blockers.leading_zeros()
-            };
-            ray & !rays[direction][nearest as usize]
-        };
+        magic::rook(square, occupied)
     }
-    attacks
 }
 
 const fn leaper_attacks(deltas: &[(i8, i8)]) -> [u64; 64] {
@@ -1069,6 +1125,85 @@ mod tests {
 
     fn fen(text: &str) -> Board {
         Board::from_fen(text).unwrap()
+    }
+
+    #[test]
+    fn free_move_shortcut_never_contradicts_full_generation() {
+        // Stalemates where the only other man is pinned, plus ordinary ones.
+        for text in [
+            "7k/8/3b4/8/8/7p/8/r5NK w - - 0 1",
+            "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+            "k7/8/8/8/8/5b2/6P1/7K w - - 0 1",
+            "4k3/8/8/8/1b6/8/3P4/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/r2B3K/8 w - - 0 1",
+        ] {
+            let board = fen(text);
+            assert_eq!(board.has_legal_move(), !board.legal_moves().is_empty());
+            assert!(!board.has_free_move() || !board.legal_moves().is_empty());
+        }
+        assert!(!fen("7k/8/3b4/8/8/7p/8/r5NK w - - 0 1").has_legal_move());
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut shortcuts = 0;
+        for (_, text) in crate::bench::POSITIONS {
+            for _ in 0..40 {
+                let mut board = fen(text);
+                for _ in 0..160 {
+                    let moves = board.legal_moves();
+                    let free = board.has_free_move();
+                    shortcuts += u32::from(free);
+                    assert!(!free || !moves.is_empty(), "{}", board.to_fen());
+                    assert!(!free || !board.in_check(board.side_to_move));
+                    assert_eq!(board.has_legal_move(), !moves.is_empty());
+                    if moves.is_empty() || board.halfmove_clock >= 100 {
+                        break;
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    board = board.make_move(moves[(state % moves.len() as u64) as usize]);
+                }
+            }
+        }
+        assert!(
+            shortcuts > 10_000,
+            "the shortcut must cover ordinary positions"
+        );
+    }
+
+    #[test]
+    fn mailbox_mirrors_bitboards_through_special_moves() {
+        fn check(board: &Board) {
+            for square in 0..64u8 {
+                let expected = [Color::White, Color::Black]
+                    .into_iter()
+                    .flat_map(|color| PIECES.map(|piece| (color, piece)))
+                    .find(|&(color, piece)| board.bitboard(color, piece) & bit(square) != 0);
+                assert_eq!(board.piece_at(square), expected, "{}", board.to_fen());
+            }
+            assert_eq!(board.piece_at(64), None);
+        }
+        fn walk(board: &Board, depth: u8) {
+            check(board);
+            if depth > 0 {
+                for mv in board.legal_moves() {
+                    walk(&board.make_move(mv), depth - 1);
+                }
+            }
+        }
+        for text in [
+            STARTPOS,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2",
+        ] {
+            walk(&fen(text), 3);
+        }
+        assert_eq!(DECODE[0], None);
+        assert_eq!(
+            DECODE[square_code(Color::Black, Piece::Queen) as usize],
+            Some((Color::Black, Piece::Queen))
+        );
     }
 
     #[test]

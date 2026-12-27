@@ -1,15 +1,33 @@
-//! Zenith NNUE v1/v2: shared 768 -> 256 feature transformer, two perspectives,
-//! clipped ReLU and a 512 -> 1 output. Scalar reference and runtime AVX2 backend.
-//! Search can load a validated v1 model; no trained network is bundled.
-//! Without an EvalFile the playing evaluator remains classical.
+//! Zenith NNUE: legacy 256-lane v1/v2 and mirrored, layered 512-lane v3.
+//! Two perspectives, scalar reference and runtime AVX2 integer inference.
+//! Search can load validated models. A build embeds the network named in
+//! `networks/default-net.txt` when its weights are present (see build.rs);
+//! without one the playing evaluator remains classical.
 
 use crate::board::{Board, Color, Piece};
+use std::sync::{Arc, OnceLock};
 
 mod format;
+pub mod v3;
 // Audited pointer intrinsics are confined to this private implementation module.
 #[allow(unsafe_code)]
 mod kernels;
 pub use format::{FILE_BYTES, FORMAT_VERSION, FORMAT_VERSION_V2, V2_FILE_BYTES};
+
+/// File name of the network embedded at build time; empty when none was.
+pub const EMBEDDED_NAME: &str = env!("ZENITH_NET_NAME");
+const EMBEDDED_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.znnue"));
+
+/// The embedded network, validated once per process. `None` when the build
+/// had no weights; `Some(Err)` would mean corrupt embedded bytes.
+pub fn embedded() -> Option<Result<Arc<Network>, String>> {
+    static NETWORK: OnceLock<Option<Result<Arc<Network>, String>>> = OnceLock::new();
+    NETWORK
+        .get_or_init(|| {
+            (!EMBEDDED_BYTES.is_empty()).then(|| Network::from_bytes(EMBEDDED_BYTES).map(Arc::new))
+        })
+        .clone()
+}
 
 pub const INPUTS: usize = 768;
 pub const HIDDEN: usize = 256;
@@ -160,6 +178,7 @@ pub struct Network {
     parameters: Parameters,
     backend: Backend,
     king_buckets: usize,
+    v3: Option<Box<v3::Runtime>>,
 }
 
 impl Network {
@@ -199,6 +218,7 @@ impl Network {
         }
         Ok(Self {
             parameters,
+            v3: None,
             king_buckets,
             backend: if Backend::Avx2.available() {
                 Backend::Avx2
@@ -215,14 +235,18 @@ impl Network {
         self.king_buckets
     }
     pub fn format_version(&self) -> u32 {
-        if self.king_buckets == 1 {
+        if self.v3.is_some() {
+            3
+        } else if self.king_buckets == 1 {
             FORMAT_VERSION
         } else {
             FORMAT_VERSION_V2
         }
     }
     pub fn file_bytes(&self) -> usize {
-        if self.king_buckets == 1 {
+        if self.v3.is_some() {
+            v3::FILE_BYTES
+        } else if self.king_buckets == 1 {
             FILE_BYTES
         } else {
             V2_FILE_BYTES
@@ -246,11 +270,50 @@ impl Network {
     }
 
     pub fn parameters(&self) -> &Parameters {
+        assert!(self.v3.is_none(), "use v3_parameters for a v3 model");
         &self.parameters
     }
 
+    pub fn v3_parameters(&self) -> Option<&v3::Parameters> {
+        self.v3.as_deref().map(|model| &model.parameters)
+    }
+    pub fn hidden_size(&self) -> usize {
+        if self.v3.is_some() {
+            v3::HIDDEN
+        } else {
+            HIDDEN
+        }
+    }
+    pub fn new_v3(parameters: v3::Parameters) -> Result<Self, String> {
+        parameters.validate()?;
+        Ok(Self {
+            parameters: Parameters {
+                feature_bias: [0; HIDDEN],
+                feature_weights: Vec::new(),
+                output_weights: [0; HIDDEN * 2],
+                output_bias: 0,
+            },
+            backend: if Backend::Avx2.available() {
+                Backend::Avx2
+            } else {
+                Backend::Scalar
+            },
+            king_buckets: v3::BANKS,
+            v3: Some(Box::new(v3::Runtime::new(parameters))),
+        })
+    }
+
     pub fn accumulator(&self, board: &Board) -> Accumulator<'_> {
-        let mut accumulator = Accumulator {
+        if let Some(p) = &self.v3 {
+            Accumulator::V3(p.accumulator(board, self.backend))
+        } else {
+            Accumulator::Legacy(self.legacy_accumulator(board))
+        }
+    }
+
+    pub(crate) fn legacy_accumulator(&self, board: &Board) -> LegacyAccumulator<'_> {
+        assert!(self.v3.is_none());
+        let mut accumulator = LegacyAccumulator {
             network: self,
             board: *board,
             sums: [self.parameters.feature_bias; 2],
@@ -263,6 +326,13 @@ impl Network {
         accumulator
     }
 
+    pub(crate) fn v3_accumulator(&self, board: &Board) -> v3::V3Accumulator<'_> {
+        self.v3
+            .as_ref()
+            .expect("v3 model")
+            .accumulator(board, self.backend)
+    }
+
     /// Deliberately separate dense forward pass for cross-checking sparse and
     /// incremental calculations. Rebuilds inputs; never reads an accumulator.
     pub fn evaluate_reference(&self, board: &Board) -> i32 {
@@ -270,6 +340,9 @@ impl Network {
     }
 
     pub fn raw_reference(&self, board: &Board) -> i64 {
+        if let Some(p) = &self.v3 {
+            return p.parameters.raw_reference(board);
+        }
         let mut raw = i64::from(self.parameters.output_bias);
         for (half, perspective) in [board.side_to_move, board.side_to_move.other()]
             .into_iter()
@@ -316,7 +389,7 @@ pub struct FeatureChanges {
 /// Exact unclipped sums for both colors plus their board snapshot. Clone before
 /// exploring a child, or update back to a parent board to undo. No heap storage.
 #[derive(Clone)]
-pub struct Accumulator<'net> {
+pub struct LegacyAccumulator<'net> {
     network: &'net Network,
     board: Board,
     sums: [[i16; HIDDEN]; 2],
@@ -324,7 +397,7 @@ pub struct Accumulator<'net> {
     bucket_refreshes: u32,
 }
 
-impl Accumulator<'_> {
+impl LegacyAccumulator<'_> {
     pub fn board(&self) -> &Board {
         &self.board
     }
@@ -355,6 +428,74 @@ impl Accumulator<'_> {
                 self.bucket_refreshes += 1;
             }
         }
+        // Legal moves have at most two removals and two additions. Collect
+        // them once, then fuse each perspective into one pass over its lanes.
+        // Arbitrary FEN resets keep the general bounded update below.
+        let empty = (Color::White, Piece::Pawn, 0u8);
+        let mut removed = [empty; 2];
+        let mut added = [empty; 2];
+        for color in [Color::White, Color::Black] {
+            for piece in PIECES {
+                let before = self.board.bitboard(color, piece);
+                let after = next.bitboard(color, piece);
+                visit(before & !after, |square| {
+                    if changes.removed < 2 {
+                        removed[changes.removed as usize] = (color, piece, square);
+                    }
+                    changes.removed += 1;
+                });
+                visit(after & !before, |square| {
+                    if changes.added < 2 {
+                        added[changes.added as usize] = (color, piece, square);
+                    }
+                    changes.added += 1;
+                });
+            }
+        }
+        if changes.removed <= 2 && changes.added <= 2 {
+            let network = self.network;
+            for perspective in [Color::White, Color::Black] {
+                if refreshed[perspective.index()] {
+                    continue;
+                }
+                let bank = self.buckets[perspective.index()] * INPUTS;
+                let row = |(color, piece, square)| {
+                    let offset = (bank + feature_index(perspective, color, piece, square)) * HIDDEN;
+                    &network.parameters.feature_weights[offset..offset + HIDDEN]
+                };
+                let sums = &mut self.sums[perspective.index()];
+                match (changes.removed, changes.added) {
+                    (1, 1) => kernels::update_delta(
+                        network.backend,
+                        sums,
+                        [row(removed[0])],
+                        [row(added[0])],
+                    ),
+                    (2, 1) => kernels::update_delta(
+                        network.backend,
+                        sums,
+                        [row(removed[0]), row(removed[1])],
+                        [row(added[0])],
+                    ),
+                    (2, 2) => kernels::update_delta(
+                        network.backend,
+                        sums,
+                        [row(removed[0]), row(removed[1])],
+                        [row(added[0]), row(added[1])],
+                    ),
+                    _ => {
+                        for &(color, piece, square) in &removed[..changes.removed as usize] {
+                            self.change_half(perspective, color, piece, square, false);
+                        }
+                        for &(color, piece, square) in &added[..changes.added as usize] {
+                            self.change_half(perspective, color, piece, square, true);
+                        }
+                    }
+                }
+            }
+            self.board = *next;
+            return changes;
+        }
         for adding in [false, true] {
             for color in [Color::White, Color::Black] {
                 for piece in PIECES {
@@ -365,11 +506,6 @@ impl Accumulator<'_> {
                     } else {
                         before & !after
                     };
-                    if adding {
-                        changes.added += changed.count_ones();
-                    } else {
-                        changes.removed += changed.count_ones();
-                    }
                     visit(changed, |square| {
                         for perspective in [Color::White, Color::Black] {
                             if !refreshed[perspective.index()] {
@@ -434,6 +570,53 @@ impl Accumulator<'_> {
     /// Draw/mate adjudication and the fifty-move rule belong to search.
     pub fn evaluate(&self) -> i32 {
         score_from_raw(self.raw_score())
+    }
+}
+
+/// Public arithmetic harness interface. Search keeps separately typed frame
+/// vectors so v1/v2 do not copy the wider v3 buffers on every search node.
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // Harness only; search stores separately typed, allocation-free frames.
+pub enum Accumulator<'net> {
+    Legacy(LegacyAccumulator<'net>),
+    V3(v3::V3Accumulator<'net>),
+}
+impl Accumulator<'_> {
+    pub fn board(&self) -> &Board {
+        match self {
+            Self::Legacy(a) => a.board(),
+            Self::V3(a) => a.board(),
+        }
+    }
+    pub fn lanes(&self, p: Color) -> &[i16] {
+        match self {
+            Self::Legacy(a) => a.lanes(p),
+            Self::V3(a) => a.lanes(p),
+        }
+    }
+    pub fn bucket_refreshes(&self) -> u32 {
+        match self {
+            Self::Legacy(a) => a.bucket_refreshes(),
+            Self::V3(a) => a.bucket_refreshes(),
+        }
+    }
+    pub fn update(&mut self, board: &Board) -> FeatureChanges {
+        match self {
+            Self::Legacy(a) => a.update(board),
+            Self::V3(a) => a.update(board),
+        }
+    }
+    pub fn raw_score(&self) -> i64 {
+        match self {
+            Self::Legacy(a) => a.raw_score(),
+            Self::V3(a) => a.raw_score(),
+        }
+    }
+    pub fn evaluate(&self) -> i32 {
+        match self {
+            Self::Legacy(a) => a.evaluate(),
+            Self::V3(a) => a.evaluate(),
+        }
     }
 }
 

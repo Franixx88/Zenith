@@ -7,8 +7,8 @@ if not exist ".venv-nnue\Scripts\python.exe" (
     exit /b 1
 )
 if not exist "target\release\zenith.exe" (
-    echo Building Zenith...
-    cargo build --release --bin zenith
+    echo Building Zenith at low priority, this takes a few minutes...
+    start "" /low /wait /b cargo build --release -j1 --bin zenith
     if errorlevel 1 (
         pause
         exit /b 1

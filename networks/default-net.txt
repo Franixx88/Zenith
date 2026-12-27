@@ -1,0 +1,3 @@
+# Network embedded into zenith.exe at build time: a file name inside networks/.
+# The weights are not in Git; ZENITH_NET=PATH overrides this choice.
+zenith-v1-1c7c79756c6e.znnue

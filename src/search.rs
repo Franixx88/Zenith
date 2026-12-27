@@ -1,9 +1,10 @@
 //! Iterative deepening, PVS, quiescence, and a bounded transposition table.
 //!
-//! TT scores require a matching reversible-history fingerprint and halfmove
-//! clock. Board hashes alone cannot safely cache repetition or 50-move results.
-//! Hash moves can still order moves across different histories. Like ordinary
-//! Zobrist keys, the context fingerprint has a theoretical collision risk.
+//! TT entries match on the position key alone, so a stored score knows
+//! nothing of the history that leads to a repetition. Before the table is
+//! read, `upcoming_repetition` asks whether the side to move can step back
+//! into an earlier position; if so the node is worth at least a draw. Stored
+//! scores are not used once the fifty-move clock reaches 90.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,7 +14,9 @@ use crate::board::{Board, EMPTY_MOVE, Move, MoveList, Piece};
 use crate::eval::evaluate;
 use crate::movepick::{MovePicker, is_capture};
 use crate::nnue::Network;
+mod context_history;
 mod evaluation;
+use context_history::ContextHistory;
 use evaluation::NnueStack;
 mod multipv;
 #[cfg(test)]
@@ -22,13 +25,16 @@ mod params;
 mod smp;
 mod tt;
 pub use params::SearchParameters;
+use params::Selectivity;
 use tt::Table;
 
 pub const MATE_SCORE: i32 = 30_000;
 pub const DEFAULT_NULL_PRUNING: bool = true;
 pub const DEFAULT_MODERN_SEARCH: bool = true;
-pub const DEFAULT_SINGULAR: bool = false;
+pub const DEFAULT_SINGULAR: bool = true;
 pub const DEFAULT_SMP_VOTING: bool = false;
+/// Penalise tried quiets and captures that failed to cut; capture history.
+pub const DEFAULT_ADVANCED_HISTORY: bool = true;
 pub const MAX_MULTI_PV: usize = 32;
 const INFINITY: i32 = 32_000;
 const MAX_PLY: usize = 128;
@@ -36,6 +42,9 @@ const MAX_DEPTH: u8 = 120;
 const ORDER_VALUES: [i32; 6] = [100, 320, 335, 500, 950, 20_000];
 const HISTORY_MAX: i32 = 16_384;
 const MAX_EXTENSIONS: u8 = 2;
+/// Per-line budget of the modern group; the real bound is the ply cap of
+/// twice the iteration depth, so this only stops runaway double extensions.
+const MODERN_EXTENSIONS: u8 = 16;
 const PIECE_SQUARES: usize = 6 * 64;
 
 #[derive(Clone)]
@@ -82,7 +91,6 @@ impl<'a> IntoIterator for &'a PvLine {
 
 #[derive(Clone, Copy)]
 struct NodeState {
-    history: u64,
     extensions_left: u8,
 }
 
@@ -119,6 +127,9 @@ pub struct Limits {
     pub depth: Option<u8>,
     pub nodes: Option<u64>,
     pub movetime: Option<Duration>,
+    /// UCI receipt time, so worker creation and search preparation consume the
+    /// same budget as searching. Library callers can leave this unset.
+    pub started_at: Option<Instant>,
     /// Clock allocation: stop between iterations; movetime remains the hard cap.
     pub soft_time: Option<Duration>,
     pub infinite: bool,
@@ -165,8 +176,14 @@ pub struct SearchStats {
     pub nnue_bucket_refreshes: u64,
     pub nnue_updates: u64,
     pub nnue_evaluations: u64,
+    pub nnue_cache_hits: u64,
+    pub nnue_cache_misses: u64,
     pub singular_probes: u64,
     pub singular_extensions: u64,
+    pub singular_double_extensions: u64,
+    pub singular_multicuts: u64,
+    pub singular_reductions: u64,
+    pub singular_verification_nodes: u64,
     pub smp_selected_worker: usize,
     pub tb_probes: u64,
     pub tb_hits: u64,
@@ -180,7 +197,8 @@ pub struct SearchStats {
     pub eval_hits: u64,
     pub tt_probes: u64,
     pub tt_key_hits: u64,
-    pub tt_context_hits: u64,
+    pub q_tt_probes: u64,
+    pub q_tt_cutoffs: u64,
     pub tt_cutoffs: u64,
     pub tt_collisions: u64,
     pub tt_replacements: u64,
@@ -193,6 +211,8 @@ pub struct SearchStats {
     pub quiet_see_pruned: u64,
     pub iir: u64,
     pub correction_updates: u64,
+    pub probcut_probes: u64,
+    pub probcut_cutoffs: u64,
     pub max_main_ply: usize,
 }
 
@@ -214,15 +234,13 @@ enum Bound {
 #[derive(Clone, Copy, Default)]
 struct Entry {
     key: u64,
-    context: u64,
-    halfmove: u16,
     depth: i16,
     score: i32,
     best: Option<Move>,
     bound: Bound,
     generation: u8,
     valid: bool,
-    extensions_left: u8,
+    pv: bool,
 }
 
 pub struct Search {
@@ -248,7 +266,8 @@ pub struct Search {
     enhancements: bool,
     modern: bool,
     correction: Vec<i16>,
-    continuation: [Vec<i16>; 2],
+    context_history: Option<ContextHistory>,
+    continuation: [Vec<i16>; 3],
     counters: [[Option<Move>; PIECE_SQUARES]; 2],
     reductions: Vec<i16>,
     eval_cache: Vec<EvalEntry>,
@@ -285,12 +304,13 @@ impl Search {
             probe_depth: 1,
             lmr: true,
             see_ordering: true,
-            advanced_history: false,
+            advanced_history: DEFAULT_ADVANCED_HISTORY,
             null_pruning: DEFAULT_NULL_PRUNING,
             pruning: true,
             enhancements: true,
             modern: DEFAULT_MODERN_SEARCH,
             correction: vec![0; 2 * 16384],
+            context_history: None,
             continuation: std::array::from_fn(|_| vec![0; 2 * PIECE_SQUARES * PIECE_SQUARES]),
             counters: [[None; PIECE_SQUARES]; 2],
             reductions,
@@ -321,6 +341,9 @@ impl Search {
         self.control = None;
         self.workers.clear();
         self.correction.fill(0);
+        if let Some(h) = &mut self.context_history {
+            h.clear();
+        }
         self.eval_cache.fill(EvalEntry::default());
         self.table.clear();
         for history in &mut self.continuation {
@@ -369,6 +392,14 @@ impl Search {
         if self.modern != enabled {
             self.clear();
             self.modern = enabled;
+        }
+    }
+
+    /// Independent experimental switch; reset all caches and workers on toggle.
+    pub fn set_context_histories(&mut self, enabled: bool) {
+        if enabled != self.context_history.is_some() {
+            self.clear();
+            self.context_history = enabled.then(ContextHistory::new);
         }
     }
 
@@ -447,7 +478,8 @@ impl Search {
         quiets: &[Move],
         captures: &[Move],
     ) {
-        let bonus = (i32::from(depth).pow(2) * 16).min(2048);
+        let bonus = (i32::from(depth).pow(2) * self.parameters.history_bonus_scale)
+            .min(self.parameters.history_bonus_max);
         let penalty = bonus / 2;
         let color = board.side_to_move.index();
         if is_capture(board, mv) {
@@ -488,7 +520,16 @@ impl Search {
         if self.threads == 1 {
             return self.search_single(board, history, limits, stop, on_info);
         }
-        let start = Instant::now();
+        let start = limits.started_at.unwrap_or_else(Instant::now);
+        // Creating helpers or converting a cold TT can cost more than a tiny
+        // clock allocation. Keep the legal fallback path cheap in time trouble.
+        if stop.load(Ordering::Relaxed)
+            || limits.movetime.is_some_and(|budget| {
+                budget.saturating_sub(start.elapsed()) <= Duration::from_millis(100)
+            })
+        {
+            return self.search_single(board, history, limits, stop, on_info);
+        }
         let control = Arc::new(Control {
             done: AtomicBool::new(false),
             nodes: AtomicU64::new(0),
@@ -524,6 +565,7 @@ impl Search {
                 worker.pruning = self.pruning;
                 worker.enhancements = self.enhancements;
                 worker.modern = self.modern;
+                worker.set_context_histories(self.context_history.is_some());
                 worker.singular = self.singular;
                 worker.smp_voting = self.smp_voting;
                 if worker.parameters != self.parameters {
@@ -594,7 +636,6 @@ impl Search {
         let threads = threads.clamp(1, 64);
         if self.threads != threads {
             self.clear();
-            self.table.make_local();
             self.threads = threads;
         }
     }
@@ -619,7 +660,10 @@ impl Search {
         stop: Arc<AtomicBool>,
         mut on_info: impl FnMut(SearchInfo),
     ) -> SearchResult {
-        let start = self.control.as_ref().map_or_else(Instant::now, |c| c.start);
+        let start = self.control.as_ref().map_or_else(
+            || limits.started_at.unwrap_or_else(Instant::now),
+            |c| c.start,
+        );
         let deadline = self.control.as_ref().map_or_else(
             || limits.movetime.and_then(|time| start.checked_add(time)),
             |c| c.deadline,
@@ -697,16 +741,11 @@ impl Search {
         if path.last() != Some(&root_key) {
             path.push(root_key);
         }
-        let root_context = path
-            .iter()
-            .rev()
-            .take(usize::from(board.halfmove_clock) + 1)
-            .fold(0_u64, |value, hash| {
-                value.wrapping_add(context_component(*hash))
-            });
         let mut context = Context {
             nnue,
-            null_active: false,
+            null_child: None,
+            nmp_min_ply: 0,
+            root_depth: MAX_PLY,
             pruning_suppressed: false,
             repetition_floor: 0,
             null_probes: 0,
@@ -725,8 +764,9 @@ impl Search {
             prior: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
             static_evals: [None; MAX_PLY],
+            threat_cache: std::array::from_fn(|_| std::cell::Cell::new(None)),
         };
-        if context.is_draw(&board, root_key) {
+        if context.is_draw(&board, root_key, 0) {
             result.score = 0;
             if context.search.multi_pv > 1 {
                 result.variations = context
@@ -786,7 +826,7 @@ impl Search {
             }
         }
         if context.search.multi_pv > 1 {
-            result = context.search_multiple(&board, root_context, repeated, result, &mut on_info);
+            result = context.search_multiple(&board, repeated, result, &mut on_info);
             context.flush_nodes();
             result.nodes = context.nodes;
             result.null_probes = context.null_probes;
@@ -800,7 +840,12 @@ impl Search {
             if context.should_stop(true) {
                 break;
             }
-            let mut window = if depth >= 4 { 35 } else { INFINITY };
+            context.root_depth = usize::from(depth);
+            let mut window = if depth >= 4 {
+                context.search.parameters.aspiration_window
+            } else {
+                INFINITY
+            };
             let mut alpha = if window == INFINITY {
                 -INFINITY
             } else {
@@ -812,9 +857,7 @@ impl Search {
                 result.score + window
             };
             let completed_score = loop {
-                let Some(score) =
-                    context.negamax(&board, i16::from(depth), 0, alpha, beta, root_context)
-                else {
+                let Some(score) = context.negamax(&board, i16::from(depth), 0, alpha, beta) else {
                     break None;
                 };
                 if score <= alpha || score >= beta {
@@ -909,8 +952,14 @@ impl SearchStats {
             nnue_bucket_refreshes,
             nnue_updates,
             nnue_evaluations,
+            nnue_cache_hits,
+            nnue_cache_misses,
             singular_probes,
             singular_extensions,
+            singular_double_extensions,
+            singular_multicuts,
+            singular_reductions,
+            singular_verification_nodes,
             tb_probes,
             tb_hits,
             tb_errors,
@@ -921,7 +970,8 @@ impl SearchStats {
             eval_hits,
             tt_probes,
             tt_key_hits,
-            tt_context_hits,
+            q_tt_probes,
+            q_tt_cutoffs,
             tt_cutoffs,
             tt_collisions,
             tt_replacements,
@@ -933,7 +983,9 @@ impl SearchStats {
             history_pruned,
             quiet_see_pruned,
             iir,
-            correction_updates
+            correction_updates,
+            probcut_probes,
+            probcut_cutoffs
         );
         self.max_main_ply = self.max_main_ply.max(other.max_main_ply);
     }
@@ -941,10 +993,19 @@ impl SearchStats {
 
 struct Context<'a> {
     nnue: Option<NnueStack<'a>>,
+    /// The singular probe's excluded move, per ply. A node with one is not a
+    /// full search of its position: no TT cutoff or store, no whole-node
+    /// shortcut. Its descendants are ordinary nodes.
     excluded: [Option<Move>; MAX_PLY],
-    null_active: bool,
-    // Null probes and verification must not recursively prune or publish
-    // artificial scores/history into the normal search caches.
+    /// Ply of the node reached by the most recent null move. Only that node
+    /// may not pass again; deeper nodes of its subtree search normally.
+    null_child: Option<usize>,
+    /// Null-move verification bans further null moves above this ply.
+    nmp_min_ply: usize,
+    /// Depth of the current iteration; extensions stop at twice this ply.
+    root_depth: usize,
+    // Classic null probes and verification must not recursively prune or
+    // publish artificial scores/history into the normal search caches.
     pruning_suppressed: bool,
     repetition_floor: usize,
     null_probes: u64,
@@ -962,9 +1023,25 @@ struct Context<'a> {
     pv: Vec<PvLine>,
     prior: [Option<Played>; MAX_PLY],
     static_evals: [Option<i32>; MAX_PLY],
+    threat_cache: [std::cell::Cell<Option<(u64, u64)>>; MAX_PLY],
 }
 
 impl Context<'_> {
+    /// Whole-node shortcuts (tablebases, static fail-high, null move,
+    /// ProbCut, IIR). Move-loop pruning and reductions only need
+    /// `!pruning_suppressed`: they also apply while a move is excluded.
+    fn pruning_allowed(&self, ply: usize) -> bool {
+        !self.pruning_suppressed && self.excluded[ply].is_none()
+    }
+    /// Stored results are keyed by placement only. The excluded-move node of a
+    /// singular probe is not a full search of its position; descendants are.
+    fn tt_writes_allowed(&self, ply: usize) -> bool {
+        !self.pruning_suppressed && self.excluded[ply].is_none()
+    }
+    /// Near the fifty-move boundary a stored score may ignore a forced draw.
+    fn tt_scores_allowed(&self, board: &Board, ply: usize) -> bool {
+        self.tt_writes_allowed(ply) && board.halfmove_clock < 90
+    }
     fn snapshot_stats(&self) -> SearchStats {
         let mut stats = self.stats.clone();
         if let Some(nnue) = &self.nnue {
@@ -1017,14 +1094,51 @@ impl Context<'_> {
         if self.search.enhancements && !self.pruning_suppressed {
             let current = Played::new(board, mv).index();
             let base = board.side_to_move.index() * PIECE_SQUARES * PIECE_SQUARES;
-            for back in 1..=2 {
+            for (table, back) in [1, 2, 4].into_iter().enumerate() {
+                if back == 4 && !self.search.modern {
+                    continue;
+                }
                 if let Some(previous) = ply.checked_sub(back).and_then(|i| self.prior[i]) {
                     let index = base + previous.index() * PIECE_SQUARES + current;
-                    value += i32::from(self.search.continuation[back - 1][index]);
+                    value += i32::from(self.search.continuation[table][index])
+                        / if back == 4 { 2 } else { 1 };
                 }
             }
         }
+        if !self.pruning_suppressed
+            && let Some(h) = &self.search.context_history
+        {
+            value += h.score(board, mv, self.threat_bits(board, ply));
+        }
         value
+    }
+
+    fn threat_bits(&self, board: &Board, ply: usize) -> u64 {
+        let key = board.hash();
+        if let Some((old, attacks)) = self.threat_cache[ply].get()
+            && old == key
+        {
+            return attacks;
+        }
+        let mut attacks = 0;
+        let enemy = board.side_to_move.other();
+        for piece in [
+            Piece::Pawn,
+            Piece::Knight,
+            Piece::Bishop,
+            Piece::Rook,
+            Piece::Queen,
+            Piece::King,
+        ] {
+            let mut bits = board.bitboard(enemy, piece);
+            while bits != 0 {
+                let square = bits.trailing_zeros() as u8;
+                bits &= bits - 1;
+                attacks |= board.piece_attacks(piece, enemy, square);
+            }
+        }
+        self.threat_cache[ply].set(Some((key, attacks)));
+        attacks
     }
 
     fn reward_continuation(
@@ -1038,13 +1152,18 @@ impl Context<'_> {
         if is_capture(board, mv) || mv.promotion.is_some() {
             return;
         }
-        let bonus = (i32::from(depth).pow(2) * 8).min(1024);
+        let p = self.search.parameters;
+        let bonus =
+            (i32::from(depth).pow(2) * p.continuation_bonus_scale).min(p.continuation_bonus_max);
         for (candidate, change) in
             std::iter::once((mv, bonus)).chain(quiets.iter().map(|&m| (m, -bonus / 2)))
         {
-            for back in 1..=2 {
+            for (table, back) in [1, 2, 4].into_iter().enumerate() {
+                if back == 4 && !self.search.modern {
+                    continue;
+                }
                 if let Some(index) = self.continuation_index(board, candidate, ply, back) {
-                    let entry = &mut self.search.continuation[back - 1][index];
+                    let entry = &mut self.search.continuation[table][index];
                     let mut value = i32::from(*entry);
                     update_history(&mut value, change);
                     *entry = value as i16;
@@ -1086,7 +1205,12 @@ impl Context<'_> {
     }
     fn correction_value(&self, board: &Board) -> i32 {
         if self.search.modern {
-            i32::from(self.search.correction[Self::correction_index(board)]) / 64
+            let pawn = i32::from(self.search.correction[Self::correction_index(board)]);
+            self.search
+                .context_history
+                .as_ref()
+                .map_or(pawn, |h| h.corrected(board, pawn))
+                / 64
         } else {
             0
         }
@@ -1135,7 +1259,18 @@ impl Context<'_> {
     }
 
     fn visit(&mut self, ply: usize) -> Option<()> {
-        if self.should_stop(self.nodes & 63 == 0) {
+        // Under tiny clocks an expensive handful of nodes must not postpone
+        // the hard stop for a full 64-node batch.
+        let time_mask = if self
+            .limits
+            .movetime
+            .is_some_and(|t| t <= Duration::from_millis(100))
+        {
+            7
+        } else {
+            63
+        };
+        if self.should_stop(self.nodes & time_mask == 0) {
             return None;
         }
         if let Some(control) = &self.search.control {
@@ -1186,17 +1321,82 @@ impl Context<'_> {
         }
     }
 
-    fn is_draw(&self, board: &Board, key: u64) -> bool {
-        board.halfmove_clock >= 100
-            || board.is_insufficient_material()
-            || self.path[self.repetition_floor..]
-                .iter()
-                .rev()
-                .take(usize::from(board.halfmove_clock) + 1)
-                .filter(|&&hash| hash == key)
-                .take(3)
-                .count()
-                >= 3
+    /// Fifty moves, dead material or repetition. `path` ends with `key`, and
+    /// the root sits `ply` entries earlier. One earlier occurrence strictly
+    /// after the root is already a draw: whoever could repeat once can repeat
+    /// again, so searching the cycle further only wastes depth. At or before
+    /// the root the game needs two earlier occurrences, a claimable threefold.
+    fn is_draw(&self, board: &Board, key: u64, ply: usize) -> bool {
+        if board.halfmove_clock >= 100 || board.is_insufficient_material() {
+            return true;
+        }
+        let current = self.path.len() - 1;
+        let root = current.saturating_sub(ply);
+        let floor = self
+            .repetition_floor
+            .max(current.saturating_sub(usize::from(board.halfmove_clock)));
+        let mut earlier = 0;
+        let mut index = current;
+        while index >= floor + 2 {
+            index -= 2;
+            if self.path[index] == key {
+                if index > root {
+                    return true;
+                }
+                earlier += 1;
+                if earlier == 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Records a child's key on the path and starts loading its TT bucket,
+    /// which the child probes after its draw checks and evaluation update.
+    fn push_child(&mut self, key: u64) {
+        self.search.table.prefetch(key);
+        self.path.push(key);
+    }
+
+    /// Whether the side to move has one quiet move back into a position of
+    /// this game or line, a draw under the rules of `is_draw`: inside the
+    /// tree one earlier occurrence suffices, at or before the root the
+    /// position must already have occurred twice. A stored score cannot see
+    /// this, because table entries do not depend on how the position arose.
+    /// Positions reached by one reversible move differ from the current one
+    /// by an odd number of plies, during which the opponent's moves cancel.
+    fn upcoming_repetition(&self, board: &Board, key: u64, ply: usize) -> bool {
+        let current = self.path.len() - 1;
+        let floor = self
+            .repetition_floor
+            .max(current.saturating_sub(usize::from(board.halfmove_clock)));
+        if current < floor + 3 {
+            return false;
+        }
+        let side = Board::side_key();
+        // Key change of the opponent's moves since `index`, side keys removed.
+        let mut opponent = key ^ self.path[current - 1] ^ side;
+        let mut index = current - 1;
+        while index >= floor + 2 {
+            opponent ^= self.path[index - 1] ^ self.path[index - 2] ^ side;
+            index -= 2;
+            if opponent != 0 || !board.reversible_move_changes_key_by(key ^ self.path[index]) {
+                continue;
+            }
+            if index + ply > current {
+                return true;
+            }
+            let target = self.path[index];
+            let mut earlier = index;
+            while earlier >= floor + 2 {
+                earlier -= 2;
+                if self.path[earlier] == target {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn negamax(
@@ -1206,12 +1406,13 @@ impl Context<'_> {
         ply: usize,
         alpha: i32,
         beta: i32,
-        history: u64,
     ) -> Option<i32> {
-        let extensions_left = if self.search.enhancements {
-            MAX_EXTENSIONS
-        } else {
+        let extensions_left = if !self.search.enhancements {
             0
+        } else if self.search.modern {
+            MODERN_EXTENSIONS
+        } else {
+            MAX_EXTENSIONS
         };
         self.node(
             board,
@@ -1219,14 +1420,24 @@ impl Context<'_> {
             ply,
             alpha,
             beta,
-            NodeState {
-                history,
-                extensions_left,
-            },
+            NodeState { extensions_left },
         )
     }
 
     fn node(
+        &mut self,
+        board: &Board,
+        depth: i16,
+        ply: usize,
+        alpha: i32,
+        beta: i32,
+        state: NodeState,
+    ) -> Option<i32> {
+        self.node_typed(board, depth, ply, alpha, beta, state, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn node_typed(
         &mut self,
         board: &Board,
         mut depth: i16,
@@ -1234,6 +1445,7 @@ impl Context<'_> {
         mut alpha: i32,
         mut beta: i32,
         mut state: NodeState,
+        cut_node: bool,
     ) -> Option<i32> {
         if depth <= 0 {
             return self.quiescence(board, ply, alpha, beta);
@@ -1243,7 +1455,7 @@ impl Context<'_> {
         self.stats.max_main_ply = self.stats.max_main_ply.max(ply);
         let key = board.hash();
         let in_check = board.in_check(board.side_to_move);
-        if self.is_draw(board, key) {
+        if self.is_draw(board, key, ply) {
             // Checkmate takes precedence over a draw claim at the boundary.
             return Some(if in_check && !board.has_legal_move() {
                 -MATE_SCORE + ply as i32
@@ -1256,27 +1468,37 @@ impl Context<'_> {
         if alpha >= beta {
             return Some(alpha);
         }
+        // With a move back into an earlier position this node is worth at
+        // least a draw, whatever the table says. Results below are raised to
+        // it; stored bounds keep what the searched moves proved. A singular
+        // probe excludes a move, possibly that one, so it does not count.
+        let floor = if ply != 0
+            && alpha < 0
+            && self.excluded[ply].is_none()
+            && self.upcoming_repetition(board, key, ply)
+        {
+            if beta <= 0 {
+                return Some(0);
+            }
+            alpha = 0;
+            0
+        } else {
+            -INFINITY
+        };
         let original_alpha = alpha;
         let requested_depth = depth;
-        let incoming_extensions = state.extensions_left;
         self.stats.tt_probes += 1;
-        let probe = self.search.table.probe(
-            key,
-            state.history,
-            board.halfmove_clock,
-            incoming_extensions,
-        );
-        self.stats.tt_key_hits += u64::from(probe.key_hit);
-        self.stats.tt_context_hits += u64::from(probe.entry.is_some());
+        let probe = self.search.table.probe(key);
+        self.stats.tt_key_hits += u64::from(probe.entry.is_some());
         self.stats.tt_collisions += u64::from(probe.collision);
+        let tt_pv = beta - alpha > 1 || probe.entry.is_some_and(|entry| entry.pv);
         let hash_move = if ply == 0 && self.search.worker_id % 2 == 1 {
             None
         } else {
-            probe.best
+            probe.entry.and_then(|entry| entry.best)
         };
         if ply != 0
-            && !self.pruning_suppressed
-            && !self.null_active
+            && self.tt_scores_allowed(board, ply)
             && let Some(entry) = probe.entry
             && entry.depth >= requested_depth
         {
@@ -1289,7 +1511,7 @@ impl Context<'_> {
                     self.pv[ply].push(mv);
                 }
                 self.stats.tt_cutoffs += 1;
-                return Some(score);
+                return Some(score.max(floor));
             }
         }
         let hash = hash_move.and_then(|mv| board.hash_child(mv).map(|child| (mv, child)));
@@ -1303,8 +1525,7 @@ impl Context<'_> {
         if ply > 0
             && board.halfmove_clock == 0
             && depth >= self.search.probe_depth
-            && !self.null_active
-            && !self.pruning_suppressed
+            && self.pruning_allowed(ply)
             && let Some(tb) = self.search.syzygy.clone()
             && tb.eligible(board, self.search.probe_limit)
         {
@@ -1320,6 +1541,7 @@ impl Context<'_> {
         if !self.pruning_suppressed
             && ply > 0
             && state.extensions_left > 0
+            && ply < 2 * self.root_depth
             && in_check
             && board.legal_count_up_to(4) <= 3
         {
@@ -1332,6 +1554,11 @@ impl Context<'_> {
         } else {
             Some(self.evaluate(board, ply))
         };
+        // A stored bound on the correct side of the static evaluation is a
+        // better estimate for whole-node pruning. `improving`, futility and
+        // correction learning keep the static value.
+        let estimate =
+            self.static_evals[ply].map(|value| self.tt_refined(board, ply, probe.entry, value));
         let improving = ply >= 2
             && self.static_evals[ply]
                 .zip(self.static_evals[ply - 2])
@@ -1339,12 +1566,12 @@ impl Context<'_> {
         let mut stored_depth = requested_depth;
         if self.search.modern
             && self.search.pruning
-            && !self.pruning_suppressed
-            && !self.null_active
+            && self.pruning_allowed(ply)
             && ply > 0
             && depth >= 5
             && hash.is_none()
             && !in_check
+            && !tt_pv
         {
             depth -= 1;
             stored_depth -= 1;
@@ -1353,36 +1580,64 @@ impl Context<'_> {
         // The ply cap is a safety bound for pathological checking sequences.
         // Legal terminal positions above are still scored exactly at the cap.
         if ply >= MAX_PLY - 1 {
-            return Some(self.evaluate(board, ply));
+            return Some(self.evaluate(board, ply).max(floor));
         }
+        let policy = Selectivity {
+            depth,
+            tt_pv,
+            cut_node,
+            improving,
+            correction: self.correction_value(board).abs(),
+        };
         // A conservative static fail-high in middlegames. Never skip terminal
         // detection, checks, PV nodes, mate windows, or null verification.
         if self.search.pruning
-            && !self.pruning_suppressed
+            && self.pruning_allowed(ply)
             && ply > 0
-            && depth <= 3
+            && i32::from(depth)
+                <= if self.search.modern {
+                    self.search.parameters.rfp_depth
+                } else {
+                    3
+                }
             && beta - alpha == 1
+            && !(self.search.modern && tt_pv)
             && !in_check
             && !is_mate_score(alpha)
             && !is_mate_score(beta)
             && board.halfmove_clock < 80
             && self.has_pruning_material(board)
-            && self.static_evals[ply].is_some_and(|eval| {
-                eval - (self.search.parameters.rfp_margin * i32::from(depth) + 70) >= beta
+            && estimate.is_some_and(|eval| {
+                let margin = if self.search.modern {
+                    policy.rfp_margin(&self.search.parameters)
+                } else {
+                    self.search.parameters.rfp_margin * i32::from(depth) + 70
+                };
+                eval - margin >= beta
             })
         {
             self.stats.reverse_cutoffs += 1;
             return Some(beta);
         }
-        if self.can_try_null(board, depth, ply, alpha, beta) {
+        if self.can_try_null(board, depth, ply, alpha, beta, estimate)
+            && !(self.search.modern
+                && tt_pv
+                && estimate.is_some_and(|v| v < beta + 80 + policy.correction))
+        {
             self.null_probes += 1;
             let passed = board.null_move().expect("guard excludes check");
             let saved_floor = self.repetition_floor;
             self.repetition_floor = self.path.len();
-            self.path.push(passed.hash());
+            self.push_child(passed.hash());
             self.pruning_suppressed = !self.search.modern;
-            self.null_active = true;
-            let reduced = (depth - self.search.parameters.nmp_base_reduction - depth / 6).max(1);
+            let saved_null = self.null_child;
+            self.null_child = Some(ply + 1);
+            let reduction = if self.search.modern {
+                policy.null_reduction(&self.search.parameters, estimate.unwrap_or(beta) - beta)
+            } else {
+                self.search.parameters.nmp_base_reduction + depth / 6
+            };
+            let reduced = (depth - reduction).max(1);
             let saved_prior = self.prior[ply];
             self.prior[ply] = None;
             let probe = self.node(
@@ -1391,16 +1646,13 @@ impl Context<'_> {
                 ply + 1,
                 -beta,
                 -beta + 1,
-                NodeState {
-                    history: 0,
-                    extensions_left: 0,
-                },
+                NodeState { extensions_left: 0 },
             );
             self.prior[ply] = saved_prior;
             self.path.pop();
             self.repetition_floor = saved_floor;
             self.pruning_suppressed = false;
-            self.null_active = false;
+            self.null_child = saved_null;
             let score = -probe?;
             if score >= beta && !is_mate_score(score) {
                 if self.search.modern && depth < 10 {
@@ -1408,19 +1660,30 @@ impl Context<'_> {
                     self.pv[ply].clear();
                     return Some(beta);
                 }
-                // Verify using actual legal moves with NMP, LMR and TT score
-                // reuse disabled. This is still selective depth, not a proof
-                // against every possible zugzwang.
-                self.pruning_suppressed = true;
-                let verified = self.node(
-                    board,
-                    (depth - self.search.parameters.nmp_base_reduction).max(1),
-                    ply,
-                    beta - 1,
-                    beta,
-                    state,
-                );
-                self.pruning_suppressed = false;
+                // Verify with real moves. This is still selective depth, not
+                // a proof against every possible zugzwang. The modern group
+                // runs an ordinary search and only bans further null moves
+                // near this node; the classic one disables NMP, LMR and TT
+                // score reuse in the whole verification.
+                let verified = if self.search.modern {
+                    let saved_min = self.nmp_min_ply;
+                    self.nmp_min_ply = ply + 1 + 3 * reduced as usize / 4;
+                    let verified = self.node(board, reduced, ply, beta - 1, beta, state);
+                    self.nmp_min_ply = saved_min;
+                    verified
+                } else {
+                    self.pruning_suppressed = true;
+                    let verified = self.node(
+                        board,
+                        (depth - self.search.parameters.nmp_base_reduction).max(1),
+                        ply,
+                        beta - 1,
+                        beta,
+                        state,
+                    );
+                    self.pruning_suppressed = false;
+                    verified
+                };
                 let verified = verified?;
                 if verified >= beta {
                     self.null_cutoffs += 1;
@@ -1430,11 +1693,87 @@ impl Context<'_> {
                 self.pv[ply].clear();
             }
         }
-        let mut singular_move = None;
-        if self.search.singular
-            && !self.null_active
-            && !self.pruning_suppressed
+        // A high-margin reduced capture search can establish an expected
+        // fail-high cheaply. Never publish it as a full-depth TT result.
+        if self.search.modern
+            && self.search.pruning
+            && self.pruning_allowed(ply)
+            && cut_node
+            && !tt_pv
             && ply > 0
+            && depth >= 5
+            && beta - alpha == 1
+            && !in_check
+            && alpha.abs() < crate::syzygy::TB_WIN_SCORE - 512
+            && beta.abs() < crate::syzygy::TB_WIN_SCORE - 512
+            && board.halfmove_clock < 80
+            && board.occupied().count_ones() > 8
+            && self.static_evals[ply].is_some_and(|eval| eval >= beta - 200)
+        {
+            let threshold = beta + self.search.parameters.probcut_margin
+                - self.search.parameters.probcut_improving * i32::from(improving);
+            // Respect an adequate, contradictory TT bound rather than doing
+            // speculative work that the existing search already refuted.
+            let contradicted = probe.entry.is_some_and(|entry| {
+                entry.depth >= depth - 3
+                    && entry.bound != Bound::Lower
+                    && score_from_tt(entry.score, ply) < threshold
+            });
+            if !contradicted {
+                let mut tactical = MovePicker::new(board, None, true, true);
+                let see_threshold = (threshold - self.static_evals[ply].unwrap()).max(0);
+                let mut tried = 0;
+                while let Some((mv, next)) = self.next_move(&mut tactical, board, ply) {
+                    if !is_capture(board, mv)
+                        || mv.promotion.is_some()
+                        || !board.see_ge(mv, see_threshold)
+                    {
+                        continue;
+                    }
+                    tried += 1;
+                    self.stats.probcut_probes += 1;
+                    let old_prior = self.prior[ply];
+                    self.prior[ply] = Some(Played::new(board, mv));
+                    self.push_child(next.hash());
+                    let mut score = self
+                        .quiescence(&next, ply + 1, -threshold, -threshold + 1)
+                        .map(|v| -v);
+                    if score.is_some_and(|v| v >= threshold) {
+                        score = self
+                            .node_typed(
+                                &next,
+                                depth - 4,
+                                ply + 1,
+                                -threshold,
+                                -threshold + 1,
+                                state,
+                                false,
+                            )
+                            .map(|v| -v);
+                    }
+                    self.path.pop();
+                    self.prior[ply] = old_prior;
+                    let score = score?;
+                    if score >= threshold
+                        && score.abs() < crate::syzygy::TB_WIN_SCORE - MAX_PLY as i32
+                    {
+                        self.stats.probcut_cutoffs += 1;
+                        self.pv[ply].clear();
+                        return Some(beta + score - threshold);
+                    }
+                    if tried == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut singular_move = None;
+        let mut singular_extension = 0;
+        if self.search.singular
+            && self.search.modern
+            && self.pruning_allowed(ply)
+            && ply > 0
+            && ply < 2 * self.root_depth
             && depth >= 6
             && state.extensions_left > 0
             && !in_check
@@ -1446,12 +1785,40 @@ impl Context<'_> {
         {
             let score = score_from_tt(entry.score, ply);
             if score.abs() < crate::syzygy::TB_WIN_SCORE - MAX_PLY as i32 {
-                let threshold = score - 2 * i32::from(depth);
+                let threshold = score
+                    - self.search.parameters.singular_depth_margin * i32::from(depth)
+                    - policy.correction / 4;
                 self.stats.singular_probes += 1;
-                let alternative =
-                    self.verify_excluding(board, (depth - 1) / 2, ply, threshold, state, mv)?;
+                let before = self.nodes;
+                let alternative = self.verify_excluding(board, (depth - 1) / 2, ply, threshold, mv);
+                self.stats.singular_verification_nodes += self.nodes - before;
+                let alternative = alternative?;
                 if alternative < threshold {
                     singular_move = Some(mv);
+                    singular_extension = 1 + i16::from(
+                        depth >= 8
+                            && !tt_pv
+                            && state.extensions_left >= 2
+                            && alternative
+                                < threshold
+                                    - self.search.parameters.singular_double_margin
+                                    - 4 * i32::from(depth)
+                                    - policy.correction / 2,
+                    );
+                } else if beta - alpha == 1
+                    && alternative >= beta
+                    && alternative.abs() < crate::syzygy::TB_WIN_SCORE - MAX_PLY as i32
+                {
+                    // Multi-cut: even without the table move a reduced search
+                    // beats beta, so several moves refute this node.
+                    self.stats.singular_multicuts += 1;
+                    return Some(alternative);
+                } else if score >= beta || cut_node {
+                    // The table move is not special and the node is expected
+                    // to fail high anyway: spend less on it.
+                    singular_move = Some(mv);
+                    singular_extension = -2;
+                    self.stats.singular_reductions += 1;
                 }
             }
         }
@@ -1469,13 +1836,21 @@ impl Context<'_> {
             let quiet = !is_capture(board, mv) && mv.promotion.is_none();
             quiet_count += usize::from(quiet);
             let history = self.quiet_history(board, mv, ply);
+            let base_reduction =
+                self.search.reductions[(depth as usize).min(127) * 256 + number.min(255)];
+            let expected_reduction = if self.search.lmr && depth >= 3 && number >= 3 {
+                policy.lmr(&self.search.parameters, base_reduction, history)
+            } else {
+                0
+            };
+            let lmr_depth = (depth - 1 - expected_reduction).max(0);
             if self.search.modern
                 && self.search.pruning
                 && !self.pruning_suppressed
                 && ply > 0
                 && number > 0
                 && beta - alpha == 1
-                && depth <= 4
+                && depth <= 8
                 && !in_check
                 && !is_mate_score(alpha)
                 && !is_mate_score(beta)
@@ -1488,94 +1863,126 @@ impl Context<'_> {
                 && !self.search.killers[ply].contains(&Some(mv))
                 && !self.is_countermove(board, mv, ply)
             {
-                if history <= 0
-                    && quiet_count > usize::from(improving) * 2 + 2 + (depth * depth) as usize
+                if !tt_pv
+                    && lmr_depth <= 4
+                    && history <= 0
+                    && quiet_count > policy.quiet_limit(&self.search.parameters, lmr_depth)
                 {
                     self.stats.lmp_pruned += 1;
                     continue;
                 }
-                if depth <= 3
+                if lmr_depth <= 5
                     && history < 2000
                     && self.static_evals[ply].is_some_and(|value| {
-                        value + 100 + self.search.parameters.futility_margin * i32::from(depth)
-                            <= alpha
+                        value + policy.futility_margin(&self.search.parameters, lmr_depth) <= alpha
                     })
                 {
                     self.stats.futility_pruned += 1;
                     continue;
                 }
-                if depth <= 2 && history < -1200 * i32::from(depth) {
+                if !tt_pv
+                    && lmr_depth <= 3
+                    && history
+                        < -self.search.parameters.history_prune * i32::from(lmr_depth + 1)
+                            - 8 * policy.correction
+                {
                     self.stats.history_pruned += 1;
                     continue;
                 }
-                if history < 1000 && !board.see_ge(mv, -30 * i32::from(depth).pow(2)) {
+                if !tt_pv
+                    && history < 1000
+                    && !board.see_ge(
+                        mv,
+                        -self.search.parameters.quiet_see * i32::from(lmr_depth + 1).pow(2)
+                            - 2 * policy.correction,
+                    )
+                {
                     self.stats.quiet_see_pruned += 1;
                     continue;
                 }
             }
             let next_key = next.hash();
-            let next_context = if next.halfmove_clock == 0 {
-                context_component(next_key)
+            let extension = if singular_move == Some(mv) {
+                singular_extension
             } else {
-                state.history.wrapping_add(context_component(next_key))
+                0
             };
-            let extension = i16::from(singular_move == Some(mv));
-            self.stats.singular_extensions += u64::from(extension != 0);
-            self.stats.extensions += u64::from(extension != 0);
+            self.stats.singular_extensions += u64::from(extension > 0);
+            self.stats.singular_double_extensions += u64::from(extension == 2);
+            self.stats.extensions += u64::from(extension > 0);
             let child_depth = depth - 1 + extension;
             let next_state = NodeState {
-                history: next_context,
-                extensions_left: state.extensions_left - extension as u8,
+                extensions_left: state.extensions_left - extension.max(0) as u8,
             };
             self.prior[ply] = Some(Played::new(board, mv));
-            self.path.push(next_key);
+            self.push_child(next_key);
             let child = if number == 0 {
-                self.node(&next, child_depth, ply + 1, -beta, -alpha, next_state)
-                    .map(|score| -score)
+                self.node_typed(
+                    &next,
+                    child_depth,
+                    ply + 1,
+                    -beta,
+                    -alpha,
+                    next_state,
+                    beta - alpha == 1 && !cut_node,
+                )
+                .map(|score| -score)
             } else {
-                // The modern group also reduces ordinary pawn moves and late
-                // PV moves. Checks, evasions, advanced/passed pawns, killers
-                // and promising history remain protected. Alpha improvements
-                // ALWAYS receive a full-depth scout before PVS re-search.
-                let reduction = if self.search.lmr
+                // Alpha improvements ALWAYS receive a full-depth scout before
+                // PVS re-search. The modern group reduces every late move
+                // that is not a promotion or an evasion: captures, checks,
+                // refutation moves and advanced/passed pawns give back one
+                // ply each instead of being exempt. The classic group keeps
+                // them, and all pawn moves, at full depth.
+                let lmr_ready = self.search.lmr
                     && !self.pruning_suppressed
                     && ply > 0
-                    && (beta - alpha == 1 || (self.search.modern && depth >= 4 && number >= 5))
                     && !is_mate_score(alpha)
                     && !is_mate_score(beta)
                     && depth >= 3
-                    && number >= 3
                     && !in_check
-                    && !is_capture(board, mv)
-                    && mv.promotion.is_none()
-                    && (if self.search.modern {
-                        !Self::dangerous_pawn(board, mv)
+                    && mv.promotion.is_none();
+                let reduction = if !lmr_ready {
+                    0
+                } else if self.search.modern {
+                    let pv_node = beta - alpha > 1;
+                    if number >= if pv_node { 4 } else { 2 } && (!pv_node || depth >= 4) {
+                        let capture = is_capture(board, mv);
+                        let learned = if capture && self.search.advanced_history {
+                            self.search.capture_entry(board, mv)
+                        } else {
+                            history
+                        };
+                        let notable = i16::from(capture)
+                            + i16::from(next.in_check(next.side_to_move))
+                            + i16::from(
+                                self.search.killers[ply].contains(&Some(mv))
+                                    || self.is_countermove(board, mv, ply),
+                            )
+                            + i16::from(Self::dangerous_pawn(board, mv));
+                        (policy.lmr(&self.search.parameters, base_reduction, learned) - notable)
+                            .max(0)
                     } else {
-                        board
-                            .piece_at(mv.from)
-                            .is_some_and(|(_, p)| p != Piece::Pawn)
-                    })
+                        0
+                    }
+                } else if beta - alpha == 1
+                    && number >= 3
+                    && !is_capture(board, mv)
+                    && board
+                        .piece_at(mv.from)
+                        .is_some_and(|(_, p)| p != Piece::Pawn)
                     && !next.in_check(next.side_to_move)
                     && !self.search.killers[ply].contains(&Some(mv))
                     && !self.is_countermove(board, mv, ply)
-                    && self.quiet_history(board, mv, ply) < 4000
+                    && history < 4000
                 {
-                    if self.search.modern {
-                        (self.search.reductions[(depth as usize).min(127) * 256 + number.min(255)]
-                            - i16::from(improving)
-                            - i16::from(beta - alpha > 1)
-                            - (history / 4000) as i16)
-                            .clamp(1, depth - 2)
-                    } else if self.search.enhancements {
+                    if self.search.enhancements {
                         let base = self.search.reductions
                             [(depth as usize).min(127) * 256 + number.min(255)];
-                        (base
-                            - i16::from(improving)
-                            - (self.quiet_history(board, mv, ply) / 4000) as i16)
-                            .clamp(
-                                1,
-                                (1 + i16::from(depth >= 6) + i16::from(depth >= 9)).min(depth - 2),
-                            )
+                        (base - i16::from(improving) - (history / 4000) as i16).clamp(
+                            1,
+                            (1 + i16::from(depth >= 6) + i16::from(depth >= 9)).min(depth - 2),
+                        )
                     } else {
                         1 + i16::from(depth >= 6 && number >= 8)
                     }
@@ -1584,19 +1991,28 @@ impl Context<'_> {
                 };
                 self.stats.reductions += u64::from(reduction > 0);
                 let mut scout = self
-                    .node(
+                    .node_typed(
                         &next,
                         child_depth - reduction,
                         ply + 1,
                         -alpha - 1,
                         -alpha,
                         next_state,
+                        true,
                     )
                     .map(|score| -score);
                 if reduction > 0 && scout.is_some_and(|score| score > alpha) {
                     self.stats.reduction_researches += 1;
                     scout = self
-                        .node(&next, child_depth, ply + 1, -alpha - 1, -alpha, next_state)
+                        .node_typed(
+                            &next,
+                            child_depth,
+                            ply + 1,
+                            -alpha - 1,
+                            -alpha,
+                            next_state,
+                            !cut_node,
+                        )
                         .map(|score| -score);
                 }
                 match scout {
@@ -1618,7 +2034,7 @@ impl Context<'_> {
                 self.update_pv(ply, mv);
             }
             if alpha >= beta {
-                if !self.pruning_suppressed && !self.null_active {
+                if !self.pruning_suppressed {
                     if !is_capture(board, mv)
                         && mv.promotion.is_none()
                         && self.search.killers[ply][0] != Some(mv)
@@ -1631,10 +2047,26 @@ impl Context<'_> {
                     }
                     self.search
                         .reward_cutoff(board, mv, depth, &quiets_tried, &captures_tried);
+                    if self.search.context_history.is_some()
+                        && !is_capture(board, mv)
+                        && mv.promotion.is_none()
+                    {
+                        let attacks = self.threat_bits(board, ply);
+                        let bonus = (i32::from(depth).pow(2) * 8).min(1024);
+                        if let Some(h) = &mut self.search.context_history {
+                            h.reward(board, mv, attacks, bonus);
+                            for &failed in &quiets_tried {
+                                h.reward(board, failed, attacks, -bonus / 2);
+                            }
+                        }
+                    }
                 }
                 break;
             }
-            if self.search.advanced_history || self.search.enhancements {
+            if self.search.advanced_history
+                || self.search.enhancements
+                || self.search.context_history.is_some()
+            {
                 if is_capture(board, mv) {
                     captures_tried.push(mv);
                 } else if mv.promotion.is_none() {
@@ -1650,26 +2082,22 @@ impl Context<'_> {
             Bound::Exact
         };
         // A root restricted by searchmoves does not describe the whole position.
-        if !self.pruning_suppressed
-            && !self.null_active
+        if self.tt_writes_allowed(ply)
             && !(ply == 0 && (self.limits.searchmoves.is_some() || self.search.multi_pv > 1))
         {
             self.stats.tt_replacements += u64::from(self.search.table.write(Entry {
                 key,
-                context: state.history,
-                halfmove: board.halfmove_clock,
                 depth: stored_depth,
-                extensions_left: incoming_extensions,
                 score: score_to_tt(best_score, ply),
                 best: best_move,
                 bound,
                 generation: self.search.generation,
                 valid: true,
+                pv: tt_pv,
             }));
         }
         if self.search.modern
-            && !self.pruning_suppressed
-            && !self.null_active
+            && self.pruning_allowed(ply)
             && !in_check
             && !(ply == 0 && (self.limits.searchmoves.is_some() || self.search.multi_pv > 1))
             && !is_mate_score(best_score)
@@ -1687,22 +2115,24 @@ impl Context<'_> {
             let weight = (i32::from(depth) + 1).clamp(1, 16);
             let entry = &mut self.search.correction[Self::correction_index(board)];
             *entry = ((i32::from(*entry) * (256 - weight) + target * weight) / 256) as i16;
+            if let Some(h) = &mut self.search.context_history {
+                h.learn_correction(board, target, weight);
+            }
             self.stats.correction_updates += 1;
         }
-        Some(best_score)
+        Some(best_score.max(floor))
     }
 
-    /// Same-position excluded-move search. No TT scores/writes, pruning or
-    /// learning can turn a reduced alternatives search into a cached full-node
-    /// result. Restore state before propagating cancellation.
-    #[allow(clippy::too_many_arguments)]
+    /// Same-position excluded-move search. The excluded node neither reads nor
+    /// writes TT scores and takes no whole-node shortcut; its move loop and all
+    /// descendants search, prune and learn like any other node. Restore state
+    /// on cancel.
     fn verify_excluding(
         &mut self,
         board: &Board,
         depth: i16,
         ply: usize,
         beta: i32,
-        state: NodeState,
         mv: Move,
     ) -> Option<i32> {
         let old_excluded = self.excluded[ply];
@@ -1711,17 +2141,14 @@ impl Context<'_> {
         let old_eval = self.static_evals[ply];
         let old_pv = self.pv[ply].clone();
         self.excluded[ply] = Some(mv);
-        self.pruning_suppressed = true;
+        self.pruning_suppressed = old_suppressed || !self.search.modern;
         let score = self.node(
             board,
             depth,
             ply,
             beta - 1,
             beta,
-            NodeState {
-                extensions_left: 0,
-                ..state
-            },
+            NodeState { extensions_left: 0 },
         );
         self.excluded[ply] = old_excluded;
         self.pruning_suppressed = old_suppressed;
@@ -1731,6 +2158,24 @@ impl Context<'_> {
         score
     }
 
+    /// `value` replaced by a usable stored score that bounds it from the
+    /// correct side: a lower bound above it or an upper bound below it.
+    /// Decisive scores and nodes that may not read TT scores keep `value`.
+    fn tt_refined(&self, board: &Board, ply: usize, entry: Option<Entry>, value: i32) -> i32 {
+        let Some(entry) = entry.filter(|_| self.tt_scores_allowed(board, ply)) else {
+            return value;
+        };
+        let score = score_from_tt(entry.score, ply);
+        let usable = score.abs() < crate::syzygy::TB_WIN_SCORE - MAX_PLY as i32
+            && match entry.bound {
+                Bound::Exact => true,
+                Bound::Lower => score > value,
+                Bound::Upper => score < value,
+            };
+        if usable { score } else { value }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn can_try_null(
         &mut self,
         board: &Board,
@@ -1738,10 +2183,12 @@ impl Context<'_> {
         ply: usize,
         alpha: i32,
         beta: i32,
+        estimate: Option<i32>,
     ) -> bool {
         if !self.search.null_pruning
-            || self.pruning_suppressed
-            || self.null_active
+            || !self.pruning_allowed(ply)
+            || self.null_child == Some(ply)
+            || ply < self.nmp_min_ply
             || ply == 0
             || depth < 4
             || beta - alpha != 1
@@ -1753,8 +2200,9 @@ impl Context<'_> {
         {
             return false;
         }
+        let margin = if self.search.modern { 0 } else { 50 };
         self.has_pruning_material(board)
-            && self.evaluate(board, ply) >= beta + if self.search.modern { 0 } else { 50 }
+            && estimate.unwrap_or_else(|| self.evaluate(board, ply)) >= beta + margin
     }
 
     fn has_pruning_material(&self, board: &Board) -> bool {
@@ -1775,7 +2223,43 @@ impl Context<'_> {
         self.visit(ply)?;
         self.enter_evaluation(board, ply);
         self.stats.qnodes += 1;
+        let key = board.hash();
         let in_check = board.in_check(board.side_to_move);
+        if self.is_draw(board, key, ply) {
+            // Checkmate takes precedence over a draw claim at the boundary.
+            return Some(if in_check && !board.has_legal_move() {
+                -MATE_SCORE + ply as i32
+            } else {
+                0
+            });
+        }
+        // Quiet moves are not searched here, so a move back into an earlier
+        // position is known only from this check; see `node_typed`.
+        let floor = if alpha < 0 && self.upcoming_repetition(board, key, ply) {
+            if beta <= 0 {
+                return Some(0);
+            }
+            alpha = 0;
+            0
+        } else {
+            -INFINITY
+        };
+        // Terminal positions return before any store, so a stored bound always
+        // belongs to a position with a legal move. Probe before that check.
+        self.stats.q_tt_probes += 1;
+        let probe = self.search.table.probe(key);
+        if let Some(entry) = probe.entry
+            && self.tt_scores_allowed(board, ply)
+        {
+            let score = score_from_tt(entry.score, ply);
+            if entry.bound == Bound::Exact
+                || (entry.bound == Bound::Lower && score >= beta)
+                || (entry.bound == Bound::Upper && score <= alpha)
+            {
+                self.stats.q_tt_cutoffs += 1;
+                return Some(score.max(floor));
+            }
+        }
         // Check evasions remain complete. Outside check, generate tactics only;
         // if none exist, distinguish a quiet position from stalemate exactly.
         if !board.has_legal_move() {
@@ -1785,25 +2269,36 @@ impl Context<'_> {
                 0
             });
         }
-        if self.is_draw(board, board.hash()) {
-            return Some(0);
-        }
         if ply >= MAX_PLY - 1 {
-            return Some(self.evaluate(board, ply));
+            return Some(self.evaluate(board, ply).max(floor));
         }
         let stand_pat = if in_check {
             -INFINITY
         } else {
             self.evaluate(board, ply)
         };
-        let mut best_score = stand_pat;
+        // Delta pruning below keeps the static value; the stand-pat bound
+        // itself uses a stored score that bounds it from the correct side.
+        let mut best_score = if in_check {
+            stand_pat
+        } else {
+            self.tt_refined(board, ply, probe.entry, stand_pat)
+        };
+        let mut best_move = None;
         if !in_check {
             if best_score >= beta {
+                self.store_quiescence(key, ply, best_score, None, Bound::Lower);
                 return Some(best_score);
             }
             alpha = alpha.max(best_score);
         }
-        let mut moves = MovePicker::new(board, None, !in_check, self.search.see_ordering);
+        // Outside check only a tactical hash move belongs to this search.
+        let hash = probe
+            .entry
+            .and_then(|entry| entry.best)
+            .filter(|&mv| in_check || mv.promotion.is_some() || is_capture(board, mv))
+            .and_then(|mv| board.hash_child(mv).map(|child| (mv, child)));
+        let mut moves = MovePicker::new(board, hash, !in_check, self.search.see_ordering);
         while let Some((mv, next)) = self.next_move(&mut moves, board, ply) {
             if self.search.pruning
                 && !self.pruning_suppressed
@@ -1826,19 +2321,24 @@ impl Context<'_> {
                 let gain = board
                     .piece_at(mv.to)
                     .map_or(100, |(_, p)| ORDER_VALUES[p.index()]);
-                if stand_pat + gain + 180 < alpha || !board.see_ge(mv, -80) {
+                if stand_pat + gain + self.search.parameters.qsearch_delta < alpha
+                    || !board.see_ge(mv, -self.search.parameters.qsearch_see)
+                {
                     self.stats.q_pruned += 1;
                     continue;
                 }
             }
             self.prior[ply] = Some(Played::new(board, mv));
-            self.path.push(next.hash());
+            self.push_child(next.hash());
             let score = self
                 .quiescence(&next, ply + 1, -beta, -alpha)
                 .map(|score| -score);
             self.path.pop();
             let score = score?;
-            best_score = best_score.max(score);
+            if score > best_score {
+                best_score = score;
+                best_move = Some(mv);
+            }
             if score > alpha {
                 alpha = score;
                 self.update_pv(ply, mv);
@@ -1847,7 +2347,36 @@ impl Context<'_> {
                 break;
             }
         }
-        Some(best_score)
+        // Pruned tactics make a non-failing-high result an upper bound only.
+        let bound = if best_score >= beta {
+            Bound::Lower
+        } else {
+            Bound::Upper
+        };
+        self.store_quiescence(key, ply, best_score, best_move, bound);
+        Some(best_score.max(floor))
+    }
+
+    fn store_quiescence(
+        &mut self,
+        key: u64,
+        ply: usize,
+        score: i32,
+        best: Option<Move>,
+        bound: Bound,
+    ) {
+        if self.tt_writes_allowed(ply) {
+            self.search.table.write(Entry {
+                key,
+                depth: 0,
+                score: score_to_tt(score, ply),
+                best,
+                bound,
+                generation: self.search.generation,
+                valid: true,
+                pv: false,
+            });
+        }
     }
 
     fn update_pv(&mut self, ply: usize, mv: Move) {
@@ -1971,34 +2500,32 @@ mod tests {
     #[test]
     fn iir_records_only_the_depth_actually_searched() {
         let board = Board::startpos();
-        let mut search = classic_search(1);
-        search.set_modern_search(true);
-        let limits = Limits::default();
-        let mut ctx = null_context(&mut search, &limits, board);
-        ctx.search.set_null_pruning(false);
-        ctx.node(
-            &board,
-            5,
-            1,
-            -INFINITY,
-            INFINITY,
-            NodeState {
-                history: 0,
-                extensions_left: 0,
-            },
-        )
-        .unwrap();
-        assert!(ctx.stats.iir > 0);
-        let entry = ctx
-            .search
-            .table
-            .probe(board.hash(), 0, board.halfmove_clock, 0)
-            .entry
+        for pv in [false, true] {
+            let mut search = classic_search(1);
+            search.set_modern_search(true);
+            let limits = Limits::default();
+            let mut ctx = null_context(&mut search, &limits, board);
+            ctx.search.set_null_pruning(false);
+            ctx.node(
+                &board,
+                5,
+                1,
+                if pv { -INFINITY } else { 999 },
+                if pv { INFINITY } else { 1000 },
+                NodeState { extensions_left: 0 },
+            )
             .unwrap();
-        assert_eq!(
-            entry.depth, 4,
-            "IIR must not publish an unsearched extra ply"
-        );
+            if !pv {
+                assert!(ctx.stats.iir > 0);
+            }
+            let entry = ctx.search.table.probe(board.hash()).entry.unwrap();
+            assert_eq!(
+                entry.depth,
+                if pv { 5 } else { 4 },
+                "IIR must not publish an unsearched extra ply"
+            );
+            assert_eq!(entry.pv, pv);
+        }
     }
 
     #[test]
@@ -2022,6 +2549,43 @@ mod tests {
     }
 
     #[test]
+    fn context_correction_preserves_raw_cache_and_toggle_clears_learning_and_workers() {
+        let board = Board::startpos();
+        let raw = evaluate(&board);
+        let mut search = Search::new(1);
+        search.set_context_histories(true);
+        let limits = Limits::default();
+        let mut ctx = null_context(&mut search, &limits, board);
+        let index = Context::correction_index(&board);
+        ctx.search.correction[index] = 640;
+        ctx.search
+            .context_history
+            .as_mut()
+            .unwrap()
+            .learn_correction(&board, 640, 256);
+        assert_eq!(ctx.evaluate(&board, 0), raw + 10);
+        let slot = board.hash() as usize & (ctx.search.eval_cache.len() - 1);
+        assert_eq!(ctx.search.eval_cache[slot].score, raw);
+        let mv = board.parse_uci_move("e2e4").unwrap();
+        let attacks = ctx.threat_bits(&board, 0);
+        ctx.search
+            .context_history
+            .as_mut()
+            .unwrap()
+            .reward(&board, mv, attacks, 1000);
+        assert!(ctx.quiet_history(&board, mv, 0) > 0);
+        ctx.pruning_suppressed = true;
+        assert_eq!(ctx.quiet_history(&board, mv, 0), 0);
+        ctx.pruning_suppressed = false;
+        ctx.search.set_context_histories(false);
+        assert!(ctx.search.context_history.is_none());
+        assert!(ctx.search.eval_cache.iter().all(|v| !v.valid));
+        ctx.search.set_context_histories(true);
+        assert_eq!(ctx.quiet_history(&board, mv, 0), 0);
+        assert_eq!(ctx.evaluate(&board, 0), raw);
+    }
+
+    #[test]
     fn modern_null_cancellation_restores_all_context_and_cannot_publish_scores() {
         let board = Board::startpos();
         let mut search = classic_search(1);
@@ -2032,21 +2596,11 @@ mod tests {
         };
         let mut ctx = null_context(&mut search, &limits, board);
         assert!(
-            ctx.node(
-                &board,
-                6,
-                1,
-                -101,
-                -100,
-                NodeState {
-                    history: 0,
-                    extensions_left: 0
-                }
-            )
-            .is_none()
+            ctx.node(&board, 6, 1, -101, -100, NodeState { extensions_left: 0 })
+                .is_none()
         );
         assert!(ctx.null_probes > 0);
-        assert!(!ctx.null_active);
+        assert!(ctx.null_child.is_none());
         assert!(!ctx.pruning_suppressed);
         assert_eq!(ctx.repetition_floor, 0);
         assert_eq!(ctx.path, vec![board.hash()]);
@@ -2156,7 +2710,9 @@ mod tests {
         let mut context = Context {
             nnue: None,
             pruning_suppressed: false,
-            null_active: false,
+            null_child: None,
+            nmp_min_ply: 0,
+            root_depth: MAX_PLY,
             repetition_floor: 0,
             null_probes: 0,
             null_cutoffs: 0,
@@ -2174,6 +2730,7 @@ mod tests {
             prior: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
             static_evals: [None; MAX_PLY],
+            threat_cache: std::array::from_fn(|_| std::cell::Cell::new(None)),
         };
         let score = context.quiescence(&board, 0, -INFINITY, INFINITY).unwrap();
         (score, context.nodes, context.pv[0].to_vec())
@@ -2188,7 +2745,9 @@ mod tests {
         Context {
             nnue: None,
             search,
-            null_active: false,
+            null_child: None,
+            nmp_min_ply: 0,
+            root_depth: MAX_PLY,
             limits,
             stop: Arc::new(AtomicBool::new(false)),
             start: Instant::now(),
@@ -2201,6 +2760,7 @@ mod tests {
             prior: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
             static_evals: [None; MAX_PLY],
+            threat_cache: std::array::from_fn(|_| std::cell::Cell::new(None)),
             pruning_suppressed: false,
             repetition_floor: 0,
             null_probes: 0,
@@ -2210,7 +2770,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_verification_is_isolated_and_restores_on_cancellation() {
+    fn excluded_verification_restores_state_and_never_publishes_its_own_node() {
         let board = Board::startpos();
         for budget in [Some(1), None] {
             let mut search = Search::new(1);
@@ -2223,17 +2783,7 @@ mod tests {
             ctx.pv[1].push(mv);
             ctx.prior[1] = Some(Played::new(&board, mv));
             ctx.static_evals[1] = Some(123);
-            let score = ctx.verify_excluding(
-                &board,
-                3,
-                1,
-                10,
-                NodeState {
-                    history: 0,
-                    extensions_left: 2,
-                },
-                mv,
-            );
+            let score = ctx.verify_excluding(&board, 3, 1, 10, mv);
             assert_eq!(score.is_none(), budget.is_some());
             assert_eq!(ctx.excluded[1], None);
             assert!(!ctx.pruning_suppressed);
@@ -2241,19 +2791,158 @@ mod tests {
             assert_eq!(ctx.static_evals[1], Some(123));
             assert_eq!(ctx.pv[1].as_ref(), &[mv]);
             assert_eq!(ctx.path, vec![board.hash()]);
-            assert!(ctx.search.table.iter().all(|e| !e.valid));
+            // The excluded node itself never publishes a score or learns a
+            // correction; its descendants are ordinary nodes and may.
             assert!(
                 ctx.search
-                    .history
+                    .table
                     .iter()
-                    .flatten()
-                    .flatten()
-                    .all(|&v| v == 0)
+                    .all(|e| !e.valid || e.key != board.hash())
             );
-            assert!(ctx.search.killers.iter().flatten().all(Option::is_none));
-            assert!(ctx.search.correction.iter().all(|&v| v == 0));
-            assert!(ctx.search.continuation.iter().flatten().all(|&v| v == 0));
-            assert_eq!(ctx.null_probes, 0);
+            let index = Context::correction_index(&board);
+            assert_eq!(ctx.search.correction[index], 0);
+            assert!(ctx.null_child.is_none());
+            assert_eq!(ctx.nmp_min_ply, 0);
+        }
+    }
+
+    #[test]
+    fn modern_null_ban_covers_only_the_null_child_excluded_node_and_verification() {
+        let board = Board::startpos();
+        let mut search = Search::new(1);
+        let limits = Limits::default();
+        let mut ctx = null_context(&mut search, &limits, board);
+        assert!(ctx.can_try_null(&board, 6, 2, -101, -100, None));
+        ctx.null_child = Some(2);
+        assert!(!ctx.can_try_null(&board, 6, 2, -101, -100, None));
+        assert!(
+            ctx.can_try_null(&board, 6, 3, -101, -100, None),
+            "only the node reached by the null move may not pass again"
+        );
+        ctx.null_child = None;
+        ctx.excluded[2] = board.parse_uci_move("e2e4").ok();
+        assert!(!ctx.can_try_null(&board, 6, 2, -101, -100, None));
+        assert!(ctx.can_try_null(&board, 6, 3, -101, -100, None));
+        ctx.excluded[2] = None;
+        ctx.nmp_min_ply = 4;
+        assert!(!ctx.can_try_null(&board, 6, 3, -101, -100, None));
+        assert!(ctx.can_try_null(&board, 6, 4, -101, -100, None));
+    }
+
+    #[test]
+    fn modern_null_subtree_passes_again_and_learns_history() {
+        let board = Board::startpos();
+        let mut search = Search::new(1);
+        let limits = Limits::default();
+        let mut ctx = null_context(&mut search, &limits, board);
+        assert!(ctx.negamax(&board, 12, 1, -101, -100).is_some());
+        assert!(ctx.null_probes > 1, "null moves recur below a null move");
+        assert!(ctx.null_child.is_none());
+        assert_eq!(ctx.repetition_floor, 0);
+        assert_eq!(ctx.path, vec![board.hash()]);
+        assert!(
+            ctx.search
+                .history
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|&v| v != 0)
+        );
+    }
+
+    #[test]
+    fn several_refutations_cut_without_searching_the_table_move() {
+        // Both Qxd5 and Bxd5 win the queen: the table move is not singular
+        // and the alternative alone already beats beta.
+        let board = Board::from_fen("4k3/8/8/3q4/8/8/6B1/3QK3 w - - 0 1").unwrap();
+        let mv = board.parse_uci_move("d1d5").unwrap();
+        let mut search = Search::new(1);
+        let limits = Limits::default();
+        let mut ctx = null_context(&mut search, &limits, board);
+        ctx.search.table.write(Entry {
+            key: board.hash(),
+            depth: 3,
+            score: score_to_tt(500, 1),
+            best: Some(mv),
+            bound: Bound::Lower,
+            generation: 0,
+            valid: true,
+            pv: false,
+        });
+        let score = ctx
+            .node_typed(
+                &board,
+                6,
+                1,
+                299,
+                300,
+                NodeState { extensions_left: 2 },
+                true,
+            )
+            .unwrap();
+        assert!(score >= 300);
+        assert_eq!(ctx.stats.singular_probes, 1);
+        assert_eq!(ctx.stats.singular_multicuts, 1);
+        assert_eq!(ctx.stats.singular_extensions, 0);
+        assert_eq!(ctx.excluded[1], None);
+        // The cut is not a search of this node and is never stored as one.
+        assert_eq!(ctx.search.table.probe(board.hash()).entry.unwrap().depth, 3);
+    }
+
+    #[test]
+    fn ordinary_table_move_at_an_expected_cut_node_is_searched_shallower() {
+        let board = Board::startpos();
+        let mv = board.parse_uci_move("e2e4").unwrap();
+        for cut_node in [false, true] {
+            let mut search = Search::new(1);
+            let limits = Limits::default();
+            let mut ctx = null_context(&mut search, &limits, board);
+            ctx.search.table.write(Entry {
+                key: board.hash(),
+                depth: 3,
+                score: 0,
+                best: Some(mv),
+                bound: Bound::Lower,
+                generation: 0,
+                valid: true,
+                pv: false,
+            });
+            let state = NodeState { extensions_left: 2 };
+            ctx.node_typed(&board, 6, 1, 299, 300, state, cut_node)
+                .unwrap();
+            assert_eq!(ctx.stats.singular_probes, 1);
+            assert_eq!(ctx.stats.singular_extensions, 0);
+            assert_eq!(ctx.stats.singular_multicuts, 0);
+            assert_eq!(ctx.stats.singular_reductions, u64::from(cut_node));
+        }
+    }
+
+    #[test]
+    fn extensions_stop_at_twice_the_iteration_depth() {
+        let board = Board::from_fen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1").unwrap();
+        let mv = board.parse_uci_move("d1d5").unwrap();
+        for (root_depth, extends) in [(1, false), (MAX_PLY, true)] {
+            let mut search = Search::new(1);
+            search.set_null_pruning(false);
+            search.set_pruning(false);
+            let limits = Limits::default();
+            let mut ctx = null_context(&mut search, &limits, board);
+            ctx.search.set_null_pruning(false);
+            ctx.root_depth = root_depth;
+            ctx.search.table.write(Entry {
+                key: board.hash(),
+                depth: 3,
+                score: score_to_tt(500, 2),
+                best: Some(mv),
+                bound: Bound::Lower,
+                generation: 0,
+                valid: true,
+                pv: false,
+            });
+            let state = NodeState { extensions_left: 2 };
+            ctx.node(&board, 6, 2, -INFINITY, INFINITY, state).unwrap();
+            assert_eq!(ctx.stats.singular_probes > 0, extends);
+            assert_eq!(ctx.stats.extensions > 0, extends);
         }
     }
 
@@ -2273,15 +2962,13 @@ mod tests {
             ctx.search.set_null_pruning(false);
             ctx.search.table.write(Entry {
                 key: board.hash(),
-                context: 0,
-                halfmove: 0,
-                extensions_left: budget,
                 depth: 3,
                 score: score_to_tt(500, 1),
                 best: Some(mv),
                 bound: Bound::Lower,
                 generation: 0,
                 valid: true,
+                pv: false,
             });
             ctx.node(
                 &board,
@@ -2290,7 +2977,6 @@ mod tests {
                 -INFINITY,
                 INFINITY,
                 NodeState {
-                    history: 0,
                     extensions_left: budget,
                 },
             )
@@ -2304,10 +2990,10 @@ mod tests {
     }
 
     #[test]
-    fn singular_never_uses_other_score_contexts_upper_bounds_or_decisive_scores() {
+    fn singular_never_uses_upper_bounds_decisive_scores_or_foreign_moves() {
         let board = Board::from_fen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1").unwrap();
         let mv = board.parse_uci_move("d1d5").unwrap();
-        for case in 0..6 {
+        for case in 0..3 {
             let mut search = Search::new(1);
             search.set_singular_extensions(true);
             search.set_pruning(false);
@@ -2316,22 +3002,17 @@ mod tests {
             ctx.search.set_null_pruning(false);
             let mut entry = Entry {
                 key: board.hash(),
-                context: 0,
-                halfmove: 0,
-                extensions_left: 2,
                 depth: 3,
                 score: 500,
                 best: Some(mv),
                 bound: Bound::Lower,
                 generation: 0,
                 valid: true,
+                pv: false,
             };
             match case {
-                0 => entry.context = 1,
-                1 => entry.halfmove = 1,
-                2 => entry.extensions_left = 1,
-                3 => entry.bound = Bound::Upper,
-                4 => entry.score = crate::syzygy::TB_WIN_SCORE,
+                0 => entry.bound = Bound::Upper,
+                1 => entry.score = crate::syzygy::TB_WIN_SCORE,
                 _ => entry.best = Board::startpos().parse_uci_move("e2e4").ok(),
             }
             ctx.search.table.write(entry);
@@ -2341,10 +3022,7 @@ mod tests {
                 1,
                 -INFINITY,
                 INFINITY,
-                NodeState {
-                    history: 0,
-                    extensions_left: 2,
-                },
+                NodeState { extensions_left: 2 },
             )
             .unwrap();
             assert_eq!(ctx.stats.singular_probes, 0, "case {case}");
@@ -2357,16 +3035,16 @@ mod tests {
         let limits = Limits::default();
         let mut board = Board::startpos();
         let mut ctx = null_context(&mut search, &limits, board);
-        assert!(ctx.can_try_null(&board, 6, 1, -101, -100));
-        assert!(!ctx.can_try_null(&board, 6, 0, -101, -100));
-        assert!(!ctx.can_try_null(&board, 3, 1, -101, -100));
-        assert!(!ctx.can_try_null(&board, 6, 1, -200, 100));
-        assert!(!ctx.can_try_null(&board, 6, 1, 100, 101));
-        assert!(!ctx.can_try_null(&board, 6, 1, -MATE_SCORE, -MATE_SCORE + 1));
+        assert!(ctx.can_try_null(&board, 6, 1, -101, -100, None));
+        assert!(!ctx.can_try_null(&board, 6, 0, -101, -100, None));
+        assert!(!ctx.can_try_null(&board, 3, 1, -101, -100, None));
+        assert!(!ctx.can_try_null(&board, 6, 1, -200, 100, None));
+        assert!(!ctx.can_try_null(&board, 6, 1, 100, 101, None));
+        assert!(!ctx.can_try_null(&board, 6, 1, -MATE_SCORE, -MATE_SCORE + 1, None));
         board.halfmove_clock = 80;
-        assert!(!ctx.can_try_null(&board, 6, 1, -101, -100));
+        assert!(!ctx.can_try_null(&board, 6, 1, -101, -100, None));
         ctx.pruning_suppressed = true;
-        assert!(!ctx.can_try_null(&Board::startpos(), 6, 1, -101, -100));
+        assert!(!ctx.can_try_null(&Board::startpos(), 6, 1, -101, -100, None));
         ctx.pruning_suppressed = false;
         for fen in [
             "4r1k1/8/8/8/8/8/PP6/R2QK2R w KQ - 0 1",
@@ -2374,7 +3052,7 @@ mod tests {
             "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
         ] {
             let board = Board::from_fen(fen).unwrap();
-            assert!(!ctx.can_try_null(&board, 6, 1, -1001, -1000), "{fen}");
+            assert!(!ctx.can_try_null(&board, 6, 1, -1001, -1000, None), "{fen}");
         }
     }
 
@@ -2440,7 +3118,6 @@ mod tests {
                 -INFINITY,
                 INFINITY,
                 NodeState {
-                    history: 0,
                     extensions_left: budget,
                 },
             )
@@ -2479,15 +3156,15 @@ mod tests {
         let mut search = classic_search(1);
         let limits = Limits::default();
         let mut ctx = null_context(&mut search, &limits, board);
-        assert_eq!(ctx.negamax(&board, 1, 1, -1000, -999, 0), Some(-999));
+        assert_eq!(ctx.negamax(&board, 1, 1, -1000, -999), Some(-999));
         assert_eq!(ctx.stats.reverse_cutoffs, 1);
         ctx.stats.reverse_cutoffs = 0;
-        ctx.negamax(&board, 1, 0, -1000, -999, 0).unwrap();
+        ctx.negamax(&board, 1, 0, -1000, -999).unwrap();
         assert_eq!(ctx.stats.reverse_cutoffs, 0);
-        ctx.negamax(&board, 1, 1, -1000, 1000, 0).unwrap();
+        ctx.negamax(&board, 1, 1, -1000, 1000).unwrap();
         assert_eq!(ctx.stats.reverse_cutoffs, 0);
         let sparse = Board::from_fen("8/8/8/8/2k5/8/2P5/2K5 w - - 0 1").unwrap();
-        ctx.negamax(&sparse, 1, 1, -1000, -999, 0).unwrap();
+        ctx.negamax(&sparse, 1, 1, -1000, -999).unwrap();
         assert_eq!(ctx.stats.reverse_cutoffs, 0);
     }
 
@@ -2520,7 +3197,7 @@ mod tests {
         let mut search = classic_search(1);
         let limits = Limits::default();
         let mut ctx = null_context(&mut search, &limits, board);
-        assert_eq!(ctx.negamax(&board, 4, 1, -101, -100, 0), Some(-100));
+        assert_eq!(ctx.negamax(&board, 4, 1, -101, -100), Some(-100));
         assert_eq!(ctx.null_cutoffs, 1);
         assert_eq!(ctx.null_probes, 1, "nested null moves must be suppressed");
         assert_eq!(ctx.path, vec![board.hash()]);
@@ -2547,7 +3224,7 @@ mod tests {
             ..Limits::default()
         };
         let mut ctx = null_context(&mut search, &limits, board);
-        assert_eq!(ctx.negamax(&board, 4, 1, -101, -100, 0), None);
+        assert_eq!(ctx.negamax(&board, 4, 1, -101, -100), None);
         assert_eq!(ctx.null_probes, 1);
         assert_eq!(ctx.path, vec![board.hash()]);
         assert_eq!(ctx.repetition_floor, 0);
@@ -2564,7 +3241,7 @@ mod tests {
         probe.pruning_suppressed = true;
         let passed = board.null_move().unwrap();
         probe.path = vec![passed.hash()];
-        assert!(probe.negamax(&passed, 1, 2, 100, 101, 0).unwrap() <= 100);
+        assert!(probe.negamax(&passed, 1, 2, 100, 101).unwrap() <= 100);
         let budget = 1 + probe.nodes;
         let limits = Limits {
             nodes: Some(budget),
@@ -2572,7 +3249,7 @@ mod tests {
         };
         // Exhaust the budget after the probe completes, before verification.
         let mut ctx = null_context(&mut search, &limits, board);
-        assert_eq!(ctx.negamax(&board, 4, 1, -101, -100, 0), None);
+        assert_eq!(ctx.negamax(&board, 4, 1, -101, -100), None);
         assert_eq!(ctx.nodes, budget);
         assert_eq!(ctx.null_probes, 1);
         assert_eq!(ctx.null_cutoffs, 0);
@@ -2592,7 +3269,7 @@ mod tests {
         let mut ctx = null_context(&mut search, &limits, board);
         ctx.path = vec![passed, 1, passed, 2, board.hash()];
         let before = ctx.path.clone();
-        assert_eq!(ctx.negamax(&board, 4, 1, 199, 200, 0), Some(200));
+        assert_eq!(ctx.negamax(&board, 4, 1, 199, 200), Some(200));
         assert_eq!(ctx.null_cutoffs, 1);
         assert_eq!(ctx.path, before);
     }
@@ -2726,59 +3403,138 @@ mod tests {
     }
 
     #[test]
-    fn cached_search_respects_changed_fifty_move_counter() {
+    fn cached_scores_do_not_hide_an_approaching_fifty_move_draw() {
+        // Within a game the clock of one placement only grows. Scores stored
+        // with a low clock must not survive into the last ten reversible plies.
         let mut search = classic_search(1);
-        let near_draw = Board::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 98 50").unwrap();
         let fresh = Board::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
+        let near_draw = Board::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 98 50").unwrap();
         assert_eq!(near_draw.hash(), fresh.hash());
         let limits = Limits {
             depth: Some(2),
             ..Limits::default()
         };
-        let drawn = search.search(
-            near_draw,
+        let winning = search.search(
+            fresh,
             &[],
             limits.clone(),
             Arc::new(AtomicBool::new(false)),
             |_| {},
         );
-        assert_eq!(drawn.score, 0);
-        let winning = search.search(fresh, &[], limits, Arc::new(AtomicBool::new(false)), |_| {});
         assert!(winning.score > 700);
-    }
-
-    #[test]
-    fn cached_search_respects_repetition_context_of_descendants() {
-        let mut search = classic_search(1);
-        let root = Board::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 8 5").unwrap();
-        let forced = root.parse_uci_move("e1f1").unwrap();
-        let child = root.make_move(forced);
-        let repeated = child
-            .make_move(child.parse_uci_move("e8f8").unwrap())
-            .hash();
-        let limits = Limits {
-            depth: Some(2),
-            searchmoves: Some(vec![forced]),
-            ..Limits::default()
-        };
-        let winning = search.search(
-            root,
-            &[root.hash()],
-            limits.clone(),
-            Arc::new(AtomicBool::new(false)),
-            |_| {},
-        );
-        assert!(winning.score > 700);
-        // The same root and clock, but Black can now claim a third occurrence
-        // of the grandchild. A cached child score from the first run is invalid.
+        assert!(search.table.iter().any(|e| e.valid));
         let drawn = search.search(
-            root,
-            &[repeated, 1, repeated, 2, root.hash()],
+            near_draw,
+            &[],
             limits,
             Arc::new(AtomicBool::new(false)),
             |_| {},
         );
         assert_eq!(drawn.score, 0);
+    }
+
+    #[test]
+    fn repetition_after_root_is_a_draw_while_the_root_needs_a_threefold() {
+        let board = Board::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 8 5").unwrap();
+        let mut search = classic_search(1);
+        let limits = Limits::default();
+        let mut ctx = null_context(&mut search, &limits, board);
+        let (a, x, y, root) = (11, 12, 13, 14);
+        // One earlier occurrence strictly after the root: the cycle is a draw.
+        ctx.path = vec![root, x, a, y, a];
+        assert!(ctx.is_draw(&board, a, 4));
+        // The same single occurrence at or before the root is not yet claimable.
+        ctx.path = vec![a, x, a];
+        assert!(!ctx.is_draw(&board, a, 2));
+        ctx.path = vec![a, x, root, y, a];
+        assert!(!ctx.is_draw(&board, a, 2));
+        // Two earlier occurrences anywhere in the reversible window: threefold.
+        ctx.path = vec![a, x, a, y, a];
+        assert!(ctx.is_draw(&board, a, 0));
+        // Outside the halfmove window or behind a null move nothing repeats.
+        let mut fresh = board;
+        fresh.halfmove_clock = 3;
+        assert!(!ctx.is_draw(&fresh, a, 0));
+        ctx.path = vec![root, x, a, y, a];
+        ctx.repetition_floor = 3;
+        assert!(!ctx.is_draw(&board, a, 4));
+    }
+
+    /// White shuffles Ra2-a4, Black Rh7-g7: A, B, C, D, then A again.
+    fn rook_shuffle() -> [Board; 4] {
+        [
+            "1k6/pp5r/8/8/8/8/R4PPP/1NB3K1 w - - 10 30",
+            "1k6/pp5r/8/8/R7/8/5PPP/1NB3K1 b - - 11 30",
+            "1k6/pp4r1/8/8/R7/8/5PPP/1NB3K1 w - - 12 31",
+            "1k6/pp4r1/8/8/8/8/R4PPP/1NB3K1 b - - 13 31",
+        ]
+        .map(|fen| Board::from_fen(fen).unwrap())
+    }
+
+    #[test]
+    fn upcoming_repetition_finds_one_move_back_into_the_game() {
+        let [a, b, c, d] = rook_shuffle();
+        let [a, c, d, b_key] = [a.hash(), c.hash(), d.hash(), b.hash()];
+        let mut search = classic_search(1);
+        let limits = Limits::default();
+        let mut ctx = null_context(&mut search, &limits, b);
+        // Black at B can play Rg7 back into C while White's a2-a4 and a4-a2
+        // cancel. Inside the tree once is enough.
+        ctx.path = vec![1, c, d, a, b_key];
+        assert!(ctx.upcoming_repetition(&b, b_key, 4));
+        // C at the root itself would be only its second occurrence.
+        assert!(!ctx.upcoming_repetition(&b, b_key, 3));
+        // Before the root it needs an earlier occurrence: then Rg7 is threefold.
+        ctx.path = vec![c, d, a, b_key, c, d, a, b_key];
+        assert!(ctx.upcoming_repetition(&b, b_key, 1));
+        ctx.path = vec![1, 2, a, b_key, c, d, a, b_key];
+        assert!(!ctx.upcoming_repetition(&b, b_key, 1));
+        // White did not come back (D replaced): no single move restores C.
+        ctx.path = vec![1, c, 2, a, b_key];
+        assert!(!ctx.upcoming_repetition(&b, b_key, 4));
+        // A null move or an irreversible move closes the window.
+        ctx.path = vec![1, c, d, a, b_key];
+        ctx.repetition_floor = 2;
+        assert!(!ctx.upcoming_repetition(&b, b_key, 4));
+        ctx.repetition_floor = 0;
+        let mut fresh = b;
+        fresh.halfmove_clock = 2;
+        assert!(!ctx.upcoming_repetition(&fresh, b_key, 4));
+        // An occupied destination is a capture, not a step back.
+        let blocked = Board::from_fen("1k6/pp4Pr/8/8/R7/8/5PPP/1NB3K1 b - - 11 30").unwrap();
+        assert!(!ctx.upcoming_repetition(&blocked, b_key, 4));
+    }
+
+    #[test]
+    fn a_stored_score_does_not_hide_a_threefold_the_opponent_can_claim() {
+        // The game Zenith drew at +1.94: a score for B stored without history
+        // said White was winning; with this history Black answers a2-a4 with
+        // Rg7, the third C. Only that root move is searched.
+        let [a, b, c, d] = rook_shuffle();
+        let a4 = a.parse_uci_move("a2a4").unwrap();
+        let limits = Limits {
+            depth: Some(4),
+            searchmoves: Some(vec![a4]),
+            ..Limits::default()
+        };
+        let mut search = classic_search(1);
+        let fresh = search.search(
+            a,
+            &[],
+            limits.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(fresh.score > 300, "{}", fresh.score);
+        let history = [c, d, a, b, c, d, a].map(|board| board.hash());
+        let repeated = search.search(
+            a,
+            &history,
+            limits,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert_eq!(repeated.score, 0);
     }
 
     #[test]

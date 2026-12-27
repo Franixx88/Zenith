@@ -17,25 +17,28 @@ fn run() -> Result<(), String> {
     match args.first().map(String::as_str) {
         None => zenith::uci::run().map_err(|error| error.to_string()),
         Some("bench") => {
-            let mut depth = 6;
+            // About 1.5 s on a desktop core: long enough for a stable NPS.
+            let mut depth = 9;
             let mut lmr = true;
             let mut see_ordering = true;
-            let mut advanced_history = false;
+            let mut advanced_history = zenith::search::DEFAULT_ADVANCED_HISTORY;
             let mut null_pruning = zenith::search::DEFAULT_NULL_PRUNING;
             let mut pruning = true;
             let mut enhancements = true;
             let mut modern = zenith::search::DEFAULT_MODERN_SEARCH;
-            let mut network = None;
+            let mut eval_file: Option<String> = None;
+            let mut context_histories = false;
             let mut arguments = args[1..].iter();
             while let Some(argument) = arguments.next() {
-                if argument == "--eval-file" {
+                if argument == "--context-history" {
+                    context_histories = true;
+                } else if argument == "--eval-file" {
                     let file = arguments
                         .next()
                         .ok_or("--eval-file requires a model path")?;
-                    if network.is_some() {
+                    if eval_file.replace(file.clone()).is_some() {
                         return Err("--eval-file may only be specified once".into());
                     }
-                    network = Some(std::sync::Arc::new(zenith::nnue::Network::load(file)?));
                 } else if argument == "--no-lmr" {
                     lmr = false;
                 } else if argument == "--no-see" {
@@ -60,13 +63,24 @@ fn run() -> Result<(), String> {
                     null_pruning = false;
                 } else {
                     depth = argument.parse::<u8>().map_err(
-                        |_| "usage: zenith bench [DEPTH] [--eval-file PATH] [--no-lmr] [--no-see] [--history] [--nmp|--no-nmp] [--no-pruning] [--no-enhancements] [--modern|--classic]",
+                        |_| "usage: zenith bench [DEPTH] [--eval-file PATH|<internal>|<empty>] [--no-lmr] [--no-see] [--history] [--context-history] [--nmp|--no-nmp] [--no-pruning] [--no-enhancements] [--modern|--classic]",
                     )?;
                 }
             }
             if !(1..=120).contains(&depth) {
                 return Err("depth must be from 1 to 120".into());
             }
+            // The engine as it plays: the embedded network unless the command
+            // line names a file, `<empty>` (classical) or `<internal>`. Testers
+            // such as OpenBench scale their clocks with this speed.
+            let eval_file = eval_file.unwrap_or_else(|| {
+                if zenith::nnue::EMBEDDED_NAME.is_empty() {
+                    "<empty>".into()
+                } else {
+                    "<internal>".into()
+                }
+            });
+            let network = zenith::uci::load_eval_file(&eval_file)?;
             zenith::bench::run(
                 depth,
                 lmr,
@@ -77,6 +91,7 @@ fn run() -> Result<(), String> {
                 enhancements,
                 modern,
                 network,
+                context_histories,
             );
             Ok(())
         }
@@ -112,7 +127,7 @@ fn run() -> Result<(), String> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Zenith {}\n\nzenith                     Run UCI on stdin/stdout\nzenith perft DEPTH [\"FEN\"]  Count legal move trees\nzenith bench [DEPTH] [--eval-file PATH] [--no-lmr] [--no-see] [--history] [--nmp|--no-nmp] [--no-pruning] [--no-enhancements] [--modern|--classic]  Run fixed search benchmark\nzenith --version           Print version",
+                "Zenith {}\n\nzenith                     Run UCI on stdin/stdout\nzenith perft DEPTH [\"FEN\"]  Count legal move trees\nzenith bench [DEPTH] [--eval-file PATH|<internal>|<empty>] [--no-lmr] [--no-see] [--history] [--context-history] [--nmp|--no-nmp] [--no-pruning] [--no-enhancements] [--modern|--classic]  Run fixed search benchmark\nzenith --version           Print version",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())

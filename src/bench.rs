@@ -38,6 +38,7 @@ pub fn run(
     enhancements: bool,
     modern: bool,
     network: Option<Arc<crate::nnue::Network>>,
+    context_histories: bool,
 ) {
     let mut search = Search::new(16);
     search.set_lmr(lmr);
@@ -47,6 +48,7 @@ pub fn run(
     search.set_pruning(pruning);
     search.set_enhancements(enhancements);
     search.set_modern_search(modern);
+    search.set_context_histories(context_histories);
     let evaluation = network.as_ref().map_or_else(
         || "classical".to_owned(),
         |model| {
@@ -61,7 +63,7 @@ pub fn run(
     let mut total_nodes = 0;
     let mut total_time = std::time::Duration::ZERO;
     println!(
-        "bench version={} depth={depth} hash_mib=16 evaluation={evaluation} lmr={lmr} see_ordering={see_ordering} advanced_history={advanced_history} null_pruning={null_pruning} pruning={pruning} enhancements={enhancements} modern={modern}",
+        "bench version={} depth={depth} hash_mib=16 evaluation={evaluation} lmr={lmr} see_ordering={see_ordering} advanced_history={advanced_history} null_pruning={null_pruning} pruning={pruning} enhancements={enhancements} modern={modern} context_histories={context_histories}",
         env!("CARGO_PKG_VERSION")
     );
     for (name, fen) in POSITIONS {
@@ -87,6 +89,20 @@ pub fn run(
             result.stats.nnue_evaluations,
         );
         println!(
+            "cache hits={} misses={} probcut probes={} cutoffs={}",
+            result.stats.nnue_cache_hits,
+            result.stats.nnue_cache_misses,
+            result.stats.probcut_probes,
+            result.stats.probcut_cutoffs
+        );
+        println!(
+            "singular probes={} extensions={} doubles={} verification_nodes={}",
+            result.stats.singular_probes,
+            result.stats.singular_extensions,
+            result.stats.singular_double_extensions,
+            result.stats.singular_verification_nodes
+        );
+        println!(
             "modern lmp={} futility={} history={} quiet_see={} iir={} corrections={}",
             result.stats.lmp_pruned,
             result.stats.futility_pruned,
@@ -96,11 +112,12 @@ pub fn run(
             result.stats.correction_updates
         );
         println!(
-            "tt probes={} keys={} contexts={} cutoffs={} collisions={} replaced={} extensions={} lmr={} researches={}",
+            "tt probes={} hits={} cutoffs={} q_probes={} q_cutoffs={} collisions={} replaced={} extensions={} lmr={} researches={}",
             result.stats.tt_probes,
             result.stats.tt_key_hits,
-            result.stats.tt_context_hits,
             result.stats.tt_cutoffs,
+            result.stats.q_tt_probes,
+            result.stats.q_tt_cutoffs,
             result.stats.tt_collisions,
             result.stats.tt_replacements,
             result.stats.extensions,
@@ -127,9 +144,11 @@ pub fn run(
             result.stats.eval_calls
         );
     }
+    let nps = (total_nodes as f64 / total_time.as_secs_f64().max(0.000_001)) as u64;
     println!(
-        "total nodes={total_nodes} time_us={} nps={}",
-        total_time.as_micros(),
-        (total_nodes as f64 / total_time.as_secs_f64().max(0.000_001)) as u64
+        "total nodes={total_nodes} time_us={} nps={nps}",
+        total_time.as_micros()
     );
+    // Last line in the format OpenBench and similar testers parse.
+    println!("{total_nodes} nodes {nps} nps");
 }

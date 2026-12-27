@@ -125,14 +125,11 @@ fn null_exclusion_and_cancelled_branches_leave_parent_accumulators_exact() {
             1,
             beta - 1,
             beta,
-            NodeState {
-                history: 0,
-                extensions_left: 0,
-            },
+            NodeState { extensions_left: 0 },
         );
         assert_eq!(result.is_some(), budget.is_none());
         assert!(ctx.null_probes > 0);
-        assert!(!ctx.null_active && !ctx.pruning_suppressed);
+        assert!(ctx.null_child.is_none() && !ctx.pruning_suppressed);
         assert_eq!(
             ctx.raw_evaluate(&board, 1),
             network.evaluate_reference(&board)
@@ -143,20 +140,7 @@ fn null_exclusion_and_cancelled_branches_leave_parent_accumulators_exact() {
     let mut ctx = super::tests::null_context(&mut search, &limits, board);
     ctx.nnue = Some(NnueStack::new(&network, &board));
     let excluded = board.parse_uci_move("e2e4").unwrap();
-    assert!(
-        ctx.verify_excluding(
-            &board,
-            3,
-            1,
-            100,
-            NodeState {
-                history: 0,
-                extensions_left: 0
-            },
-            excluded
-        )
-        .is_some()
-    );
+    assert!(ctx.verify_excluding(&board, 3, 1, 100, excluded).is_some());
     assert_eq!(
         ctx.raw_evaluate(&board, 1),
         network.evaluate_reference(&board)
@@ -277,4 +261,256 @@ fn lazy_frames_handle_special_moves_skipped_parents_and_sibling_reuse() {
             assert_eq!(stack.evaluate(0), network.evaluate_reference(&root));
         }
     }
+}
+
+#[test]
+fn v3_lazy_frames_match_refresh_tree_with_context_histories_and_mirror_changes() {
+    let mut p = nnue::v3::Parameters::default();
+    p.feature_bias.fill(128);
+    for (i, w) in p.feature_weights.iter_mut().enumerate() {
+        *w = (((i * 17) ^ (i >> 9)) % 17) as i16 - 8;
+    }
+    for h in &mut p.heads {
+        for (i, w) in h.l1_weights.iter_mut().enumerate() {
+            *w = (i % 19) as i16 - 9;
+        }
+        h.l1_bias.fill(6000);
+        h.l2_weights[0] = 64;
+        h.output_weights[0] = 64;
+    }
+    let network = Arc::new(Network::new_v3(p).unwrap());
+    for fen in [
+        crate::bench::POSITIONS[1].1,
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+    ] {
+        let board = Board::from_fen(fen).unwrap();
+        let mut a = Search::new(1);
+        let mut b = Search::new(1);
+        for search in [&mut a, &mut b] {
+            search.set_network(Some(network.clone()));
+            search.set_context_histories(true);
+        }
+        b.reference_nnue = true;
+        let a = run(&mut a, board, 4, 4000);
+        let b = run(&mut b, board, 4, 4000);
+        assert_eq!(
+            (a.score, a.best_move, a.nodes, a.pv),
+            (b.score, b.best_move, b.nodes, b.pv)
+        );
+    }
+    let root = Board::from_fen("7k/8/8/8/8/8/8/3K4 w - - 0 1").unwrap();
+    let child = root.make_move(root.parse_uci_move("d1e1").unwrap());
+    let mut stack = NnueStack::new(&network, &root);
+    stack.enter(&child, 1);
+    if let Some(null) = child.null_move() {
+        stack.enter(&null, 2);
+        assert_eq!(stack.evaluate(2), network.evaluate_reference(&null));
+    }
+    assert_eq!(stack.evaluate(1), network.evaluate_reference(&child));
+    assert_eq!(stack.evaluate(0), network.evaluate_reference(&root));
+}
+
+#[test]
+fn v3_cache_revisits_banks_on_siblings_and_unrelated_boards_without_stale_sums() {
+    let mut p = nnue::v3::Parameters::default();
+    p.feature_bias.fill(nnue::MAX_FEATURE_BIAS);
+    for (i, w) in p.feature_weights.iter_mut().enumerate() {
+        *w = if (i / nnue::v3::HIDDEN).is_multiple_of(2) {
+            nnue::MAX_FEATURE_WEIGHT
+        } else {
+            -nnue::MAX_FEATURE_WEIGHT
+        };
+    }
+    let network = Network::new_v3(p).unwrap();
+    let root = Board::from_fen("7k/8/8/8/8/8/8/3K4 w - - 0 1").unwrap();
+    // Castling, promotion, captures and mirror/bank changes; both perspectives
+    // revisit cached contexts with entirely different piece placements.
+    let boards: Vec<_> = [
+        "7k/8/8/8/8/8/8/4K3 w - - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+        "4k3/8/8/8/8/8/8/R4RK1 b - - 1 1",
+        "7k/P7/8/8/8/8/8/3K4 w - - 0 1",
+        "N6k/8/8/8/8/8/8/4K3 b - - 0 1",
+        crate::bench::POSITIONS[1].1,
+    ]
+    .iter()
+    .map(|fen| Board::from_fen(fen).unwrap())
+    .collect();
+    for backend in [Backend::Scalar, Backend::Avx2]
+        .into_iter()
+        .filter(|b| b.available())
+    {
+        let selected = Network::from_bytes(&network.to_bytes())
+            .unwrap()
+            .with_backend(backend)
+            .unwrap();
+        let mut acc = selected.v3_accumulator(&root);
+        let mut cache = nnue::v3::AccumulatorCache::new();
+        for board in boards.iter().chain(boards.iter().rev()).cycle().take(36) {
+            acc.update_cached(board, &mut cache);
+            let fresh = selected.v3_accumulator(board);
+            for c in [Color::White, Color::Black] {
+                assert_eq!(acc.lanes(c), fresh.lanes(c));
+            }
+            assert_eq!(acc.raw_score(), fresh.raw_score());
+        }
+        assert!(cache.hits > 0 && cache.misses > 0);
+    }
+}
+
+#[test]
+fn expired_uci_receipt_budget_never_starts_an_iteration() {
+    let board = Board::startpos();
+    for threads in [1, 4] {
+        let mut search = Search::new(1);
+        search.set_threads(threads);
+        let result = search.search(
+            board,
+            &[board.hash()],
+            Limits {
+                movetime: Some(Duration::from_millis(1)),
+                started_at: Some(Instant::now() - Duration::from_secs(1)),
+                ..Limits::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            |_| panic!("expired move searched an iteration"),
+        );
+        assert_eq!(result.depth, 0);
+        assert_eq!(result.nodes, 0);
+        assert!(board.legal_moves().contains(&result.best_move.unwrap()));
+    }
+}
+
+#[test]
+fn tiny_clock_avoids_cold_smp_helper_allocation() {
+    let board = Board::startpos();
+    let mut search = Search::new(1);
+    search.set_threads(8);
+    let result = search.search(
+        board,
+        &[board.hash()],
+        Limits {
+            movetime: Some(Duration::from_millis(1)),
+            ..Limits::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    assert!(search.workers.is_empty());
+    assert_eq!(result.stats.helper_nodes, 0);
+    assert!(board.legal_moves().contains(&result.best_move.unwrap()));
+}
+
+#[test]
+fn probcut_requires_cut_node_and_restores_cancelled_capture_state() {
+    let board =
+        Board::from_fen("rnb1kbnr/pppp1ppp/8/3q4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3").unwrap();
+    let threshold = evaluate(&board);
+    for (cut_node, nodes) in [(false, None), (true, None), (true, Some(1))] {
+        let mut search = Search::new(1);
+        let limits = Limits {
+            nodes,
+            ..Limits::default()
+        };
+        let mut ctx = super::tests::null_context(&mut search, &limits, board);
+        ctx.search.set_null_pruning(false);
+        let path = ctx.path.clone();
+        let state = NodeState { extensions_left: 0 };
+        let score = ctx.node_typed(&board, 6, 1, threshold - 1, threshold, state, cut_node);
+        assert_eq!(ctx.path, path);
+        if cut_node {
+            assert!(ctx.prior[1].is_none());
+        }
+        if nodes.is_some() {
+            assert!(score.is_none());
+            assert!(ctx.stats.probcut_probes > 0);
+        } else if cut_node {
+            assert!(ctx.stats.probcut_cutoffs > 0);
+            assert!(score.unwrap() >= threshold);
+            // No full-depth entry for the speculative parent cutoff.
+            assert!(
+                !ctx.search
+                    .table
+                    .iter()
+                    .any(|e| e.valid && e.key == board.hash() && e.depth >= 6)
+            );
+        } else {
+            assert_eq!(ctx.stats.probcut_probes, 0);
+        }
+    }
+}
+
+#[test]
+fn tt_pv_protects_a_nonpv_node_from_static_fail_high() {
+    let board = Board::startpos();
+    for pv in [false, true] {
+        let mut search = Search::new(1);
+        search.set_singular_extensions(false);
+        let limits = Limits::default();
+        let mut ctx = super::tests::null_context(&mut search, &limits, board);
+        ctx.search.set_null_pruning(false);
+        ctx.search.table.write(Entry {
+            key: board.hash(),
+            pv,
+            depth: 0,
+            valid: true,
+            bound: Bound::Upper,
+            ..Entry::default()
+        });
+        let score = ctx.node(&board, 4, 1, -1001, -1000, NodeState { extensions_left: 0 });
+        assert!(score.unwrap() >= -1000);
+        assert_eq!(ctx.nodes > 1, pv);
+    }
+}
+
+#[test]
+fn modern_exclusion_prunes_descendants_without_publishing_the_excluded_node() {
+    let board = Board::startpos();
+    let mut search = Search::new(1);
+    let limits = Limits::default();
+    let mut ctx = super::tests::null_context(&mut search, &limits, board);
+    let excluded = board.parse_uci_move("e2e4").unwrap();
+    let score = ctx.verify_excluding(&board, 5, 1, 1000, excluded).unwrap();
+    assert!(score < 1000);
+    assert!(ctx.stats.reverse_cutoffs > 0);
+    // Descendants are ordinary positions and may be stored; the node with an
+    // excluded move is not a full search of the root position.
+    assert!(
+        ctx.search
+            .table
+            .iter()
+            .all(|e| !e.valid || e.key != board.hash())
+    );
+    assert!(ctx.excluded[1].is_none() && ctx.null_child.is_none());
+    assert!(!ctx.pruning_suppressed);
+    assert_eq!(ctx.path, vec![board.hash()]);
+}
+
+#[test]
+fn clear_singularity_can_use_two_plies_but_never_exceeds_the_line_budget() {
+    let board = Board::from_fen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1").unwrap();
+    let mv = board.parse_uci_move("d1d5").unwrap();
+    let mut search = Search::new(1);
+    search.set_pruning(false);
+    let limits = Limits {
+        nodes: Some(50_000),
+        ..Limits::default()
+    };
+    let mut ctx = super::tests::null_context(&mut search, &limits, board);
+    ctx.search.set_null_pruning(false);
+    ctx.search.table.write(Entry {
+        key: board.hash(),
+        score: 500,
+        depth: 5,
+        best: Some(mv),
+        bound: Bound::Lower,
+        valid: true,
+        ..Entry::default()
+    });
+    let _ = ctx.node_typed(&board, 8, 1, -1, 0, NodeState { extensions_left: 2 }, true);
+    assert!(ctx.stats.singular_verification_nodes > 0);
+    assert!(ctx.stats.singular_double_extensions > 0);
+    assert!(ctx.stats.max_main_ply <= 10);
+    assert!(ctx.excluded[1].is_none());
+    assert_eq!(ctx.path, vec![board.hash()]);
 }

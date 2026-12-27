@@ -13,7 +13,7 @@ Windows x86-64 закреплена SHA-256 архива и исполняемо
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/install_fastchess.ps1
-.venv-nnue/Scripts/python.exe -m unittest discover -s tools -p test_engine_test.py -v
+.venv-nnue/Scripts/python.exe -m unittest discover -s tools -p "test_*.py" -v
 ```
 
 Нужен только python-chess, без PyTorch: зависимости закреплены в
@@ -54,18 +54,46 @@ alpha=beta=0.05. `--sprt 0 5` означает гипотезы об относ�
 граница не пересечена, результат `inconclusive`. Восемь контрольных партий или
 положительный счёт не заменяют этот критерий.
 
-128 дебютных корней разделены по **семействам**, а не соседним строкам:
-F01–F16 для calibration, F17–F32 для holdout, по 64 уникальные позиции.
-Набор небольшой: при большем числе пар он повторяется. Перед длительным
-подтверждающим тестом нужен более широкий независимый дебютный набор;
-существующий стенд не устраняет эту статистическую границу.
+По умолчанию дебюты берутся из книги UHO `data/books/UHO_Lichess_4852_v1.epd`
+(2,6 млн позиций, источник и установка — `data/books/README.md`). Каждый матч
+записывает в `openings.epd` свою выборку из `--pairs` разных позиций (seed
+`--seed`) и играет их по порядку, так что дебюты внутри матча не повторяются.
+Пары узнаются по стартовой позиции (тег FEN): ходов из книги в EPD нет.
+
+Старая книга `data/openings.txt` (`--book data/openings.txt`) — 128 корней,
+разделённых по **семействам**, а не соседним строкам: F01–F16 для calibration,
+F17–F32 для holdout, по 64 уникальные позиции. Она мала и при большем числе пар
+повторяется, поэтому годится только для калибровочных прогонов; `--split`
+работает только с ней.
 
 Пример проверки отдельной фичи:
 
 ```powershell
-.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/singular-example --pairs 512 --tc 0:02+0.05 --overhead 30 --threads 1 --concurrency 4 --split calibration --candidate-option "Singular Extensions=true" --sprt 0 5
-.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/voting-example --pairs 128 --tc 0:02+0.05 --overhead 30 --threads 8 --concurrency 1 --split holdout --candidate-option "SMP Voting=true" --sprt 0 5
+.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/singular-example --book data/openings.txt --pairs 512 --tc 0:02+0.05 --overhead 30 --threads 1 --concurrency 4 --split calibration --candidate-option "Singular Extensions=true" --sprt 0 5
+.venv-nnue/Scripts/python.exe tools/engine_test.py target/release/zenith.exe target/baselines/zenith-0.10.1.exe target/matches/voting-example --book data/openings.txt --pairs 128 --tc 0:02+0.05 --overhead 30 --threads 8 --concurrency 1 --split holdout --candidate-option "SMP Voting=true" --sprt 0 5
 ```
+
+Матч, прерванный отключением питания, продолжается в той же папке:
+
+```powershell
+.venv-nnue/Scripts/python.exe tools/engine_test.py --resume target/matches/ИМЯ
+```
+
+Хеши движков, Fastchess и дебютов сверяются с `manifest.json`. В PGN остаются
+пары 1..K, где сыграны обе партии; отсечка зависит только от номеров, не от
+результатов. По ним заново считается статистика SPRT, а исходный PGN
+сохраняется рядом как `games-before-resume-N.pgn`. Матч с готовым
+`summary.json` или со случайным порядком дебютов не продолжается.
+
+Следить за матчем можно в браузере:
+
+```powershell
+.venv-nnue/Scripts/python.exe tools/match_viewer.py --open
+```
+
+Страница `http://127.0.0.1:8765` доступна только с этого компьютера и только
+читает файлы матчей: LLR, Elo, пары и доска, на которой проигрываются
+законченные партии (Fastchess пишет партию в PGN, когда она закончена).
 
 Для подбора констант сначала сравнивается **одна** перемена на calibration.
 Сохранённый кандидат проверяется на holdout без нового подбора. Смена параметров

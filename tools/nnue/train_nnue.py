@@ -35,7 +35,9 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
-from records import RECORD, check_records, record_count, sample_records, shuffled_batches, dataset_identity
+import v3_model
+from awake_time import awake_seconds
+from records import RECORD, check_records, record_count, sample_records, shuffled_batches, dataset_identity, outcomes
 
 INPUTS, HIDDEN = 768, 256
 QA, QB, CP_SCALE, MAX_SCORE = 255, 64, 400, 28_000
@@ -113,6 +115,11 @@ class Net(nn.Module):
 
 def initialize_from_checkpoint(model, initial):
     """Copy v1 banks exactly into v2; optimizer/schedule intentionally reset."""
+    if getattr(model, "architecture", None) == "v3":
+        if initial.get("contract", {}).get("architecture") != "v3":
+            raise ValueError("v3 requires v3 weights; legacy mirroring/pairwise cannot be warm-started exactly")
+        model.load_state_dict(initial["model"])
+        return
     state = dict(initial["model"])
     shape = tuple(state["ft.weight"].shape)
     if shape == (HIDDEN, INPUTS) and model.king_buckets == KING_BUCKETS:
@@ -140,6 +147,8 @@ def _round_away(values, scale, bound, name):
 
 
 def quantize(model):
+    if getattr(model, "architecture", None) == "v3":
+        return v3_model.quantize(model)
     ft_w = model.ft.weight.detach().cpu().numpy().astype(np.float32).T  # feature-major
     return {
         "ft_b": _round_away(model.ft.bias.detach().cpu().numpy(), QA, MAX_FT_B, "ft bias"),
@@ -153,6 +162,8 @@ def quantize(model):
 
 def quantized_cp(q, x_stm, x_opp):
     """Exact integer arithmetic of the Rust engine (float64 is exact at these magnitudes)."""
+    if q.get("version") == 3:
+        return v3_model.quantized_cp(q, x_stm, x_opp)
     dev = x_stm.device
     ft_w = torch.as_tensor(q["ft_w"], dtype=torch.float64, device=dev)
     buckets = ft_w.shape[0] // INPUTS
@@ -176,6 +187,8 @@ def fnv1a64(data):
 
 
 def to_bytes(q):
+    if q.get("version") == 3:
+        return v3_model.to_bytes(q)
     buckets = q["ft_w"].shape[0] // INPUTS
     if buckets not in (1, KING_BUCKETS) or q["ft_w"].shape != (buckets * INPUTS, HIDDEN):
         raise ValueError("unsupported NNUE feature dimensions")
@@ -245,8 +258,26 @@ def prefetch(generator, depth=6):
 
 
 # ----------------------------------------------------------------- evaluation
+def prediction(model, x, xo, scale):
+    # Preserve the exact v1/v2 operation order for existing resume contracts.
+    logits = (model.forward_cp(x, xo) / scale if getattr(model, "architecture", None) == "v3"
+              else model(x, xo) * (CP_SCALE / scale))
+    return torch.sigmoid(logits)
+
+
+def training_target(score, scale, result=None, wdl_weight=0.0):
+    teacher = torch.sigmoid(score / scale)
+    if wdl_weight == 0:
+        return teacher
+    if not 0 < wdl_weight <= 1 or result is None:
+        raise ValueError("WDL mixture needs weight in (0,1] and known game outcomes")
+    if not torch.isfinite(result).all() or not ((result == 0) | (result == 0.5) | (result == 1)).all():
+        raise ValueError("invalid side-to-move game outcome")
+    return (1 - wdl_weight) * teacher + wdl_weight * result
+
+
 @torch.no_grad()
-def validate(model, val, scale, device, inv, chunk=4096):
+def validate(model, val, scale, device, inv, chunk=4096, wdl_weight=0.0):
     if len(val) == 0:
         raise ValueError("validation must contain records")
     model.eval()
@@ -257,8 +288,9 @@ def validate(model, val, scale, device, inv, chunk=4096):
         part = val[i:i + chunk]
         x, xo = unpack(torch.from_numpy(np.ascontiguousarray(part["bits"])), device, inv)
         score = torch.from_numpy(part["score"].astype(np.float32)).to(device)
-        target = torch.sigmoid(score / scale)
-        pred = torch.sigmoid(model(x, xo) * (CP_SCALE / scale))
+        result = torch.from_numpy(outcomes(part)).to(device) if wdl_weight else None
+        target = training_target(score, scale, result, wdl_weight)
+        pred = prediction(model, x, xo, scale)
         _, cp = quantized_cp(q, x.to(qdev), xo.to(qdev))
         cp = cp.to(device).float()
         sums["float"] += ((pred - target) ** 2).sum().item()
@@ -306,6 +338,8 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--sigmoid-scale", type=float, default=400.0,
                     help="S in sigmoid(cp/S) for loss; the file's cp unit stays 400")
+    ap.add_argument("--wdl-weight", type=float, default=0.0,
+                    help="mix game outcome with teacher sigmoid; requires a v2 binpack recipe")
     ap.add_argument("--val-rows", type=int, default=500_000)
     ap.add_argument("--train-shards", type=int, default=0, help="use only the first N shards (0=all); shards are uniform random subsets")
     ap.add_argument("--device", default="auto")
@@ -315,6 +349,8 @@ def main():
     ap.add_argument("--init-model", type=Path, help="warm start weights on new data; reset optimizer/schedule")
     ap.add_argument("--king-buckets", type=int, choices=[1, KING_BUCKETS], default=1,
                     help="1=v1, 4=v2 relative king quadrants")
+    ap.add_argument("--architecture", choices=["legacy", "v3"], default="legacy",
+                    help="v3: mirrored 16 banks, 512 FT, pairwise, 8 x 512-16-32-1 heads, QAT")
     ap.add_argument("--block-rows", type=int, default=65536)
     ap.add_argument("--val-chunk", type=int, default=4096)
     ap.add_argument("--stop-after-epochs", type=int, help="stop at this epoch boundary; keep the full --epochs schedule")
@@ -322,6 +358,10 @@ def main():
     ap.add_argument("--max-train-seconds", type=float,
                     help="per invocation time budget; finish and checkpoint the current epoch before stopping")
     args = ap.parse_args()
+    if not math.isfinite(args.wdl_weight) or not 0 <= args.wdl_weight <= 1:
+        ap.error("wdl-weight must be in [0,1]")
+    if args.wdl_weight and not args.binpack_config:
+        ap.error("WDL training requires a v2 binpack recipe with known results")
 
     for name in ["epochs", "batch_size", "val_rows", "val_chunk", "threads", "log_every"]:
         if getattr(args, name) <= 0:
@@ -332,6 +372,8 @@ def main():
         ap.error("stop-after-epochs must be within 1..epochs")
     if args.resume and args.init_model:
         ap.error("resume and init-model are mutually exclusive")
+    if args.architecture == "v3" and args.king_buckets != 1:
+        ap.error("v3 fixes its own 16 mirrored banks; omit --king-buckets")
     if args.binpack_config and not 0 < args.epoch_rows < 2**64:
         ap.error("binpack input requires positive --epoch-rows")
     if args.data and (args.epoch_rows or args.binpack_reader):
@@ -343,6 +385,8 @@ def main():
         ap.error("max-train-seconds must be finite and positive")
     if args.threads:
         torch.set_num_threads(args.threads)
+    if args.architecture == "v3":
+        torch.backends.cuda.matmul.allow_tf32 = False
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available()
@@ -355,6 +399,8 @@ def main():
         native = BinpackSource(args.binpack_config, args.binpack_reader)
         rows = [args.epoch_rows]
         manifest, data_fingerprint = native.manifest, native.fingerprint
+        if args.wdl_weight and not native.with_results:
+            raise ValueError("WDL training requires binpack-stream-v2; v1 outcomes are unknown")
         val = native.validation(args.val_rows)
     else:
         files = sorted(args.data.glob("train-*.bin"))
@@ -375,8 +421,12 @@ def main():
                     torch=str(torch.__version__), numpy=np.__version__)
     if native is not None:
         contract.update(input_format="binpack", epoch_rows=args.epoch_rows)
+    if args.wdl_weight:
+        contract.update(wdl_weight=args.wdl_weight, target="teacher-sigmoid/game-outcome-mixture-v1")
     if args.king_buckets != 1:
         contract["king_buckets"] = args.king_buckets
+    if args.architecture == "v3":
+        contract.update(architecture="v3", king_buckets=16, factorizer=True, quantization="integer-ste-v1")
     if args.out.exists() and any(args.out.iterdir()):
         if not args.resume or args.resume.resolve().parent != args.out.resolve():
             raise ValueError("output run exists; use a fresh directory or resume its checkpoint")
@@ -385,7 +435,7 @@ def main():
           f"steps/epoch={steps_per_epoch:,}", flush=True)
 
     inv = torch.as_tensor(opponent_inverse_permutation(), device=device)
-    model = Net(args.king_buckets).to(device)
+    model = (v3_model.Net() if args.architecture == "v3" else Net(args.king_buckets)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     epoch0, step, best = 0, 0, float("inf")
     history, best_blob, best_epoch = [], None, None
@@ -394,7 +444,7 @@ def main():
         initial = torch.load(args.init_model, map_location="cpu", weights_only=True)
         initialize_from_checkpoint(model, initial)
         initialization = {"source_sha256": hashlib.sha256(args.init_model.read_bytes()).hexdigest(),
-                          "validation": validate(model, val, args.sigmoid_scale, device, inv, args.val_chunk)}
+                          "validation": validate(model, val, args.sigmoid_scale, device, inv, args.val_chunk, args.wdl_weight)}
         print("INIT " + json.dumps(initialization), flush=True)
         atomic_bytes(args.out / "initial.znnue", to_bytes(quantize(model)))
         atomic_json(args.out / "initial-validation.json", initialization)
@@ -422,18 +472,21 @@ def main():
         t = (s - args.warmup_steps) / max(1, total_steps - args.warmup_steps)
         return args.lr_final + 0.5 * (args.lr - args.lr_final) * (1 + math.cos(math.pi * min(t, 1)))
 
-    training_started = time.monotonic()
+    training_started = awake_seconds()
+    training_wall_started = time.monotonic()
     for epoch in range(epoch0, args.epochs):
-        start, seen, running = time.time(), 0, 0.0
+        start, seen, running = awake_seconds(), 0, 0.0
         logged = 0
         iterator = native.epoch(args.epoch_rows, args.batch_size, args.block_rows, rng) if native else shard_batches(files, args.batch_size, rng, args.block_rows)
         with closing(prefetch(iterator)) as batches:
-            for bits, score in batches:
+            for batch in batches:
+                bits, score = batch[:2]
+                result = batch[2].to(device) if len(batch) == 3 else None
                 for group in optimizer.param_groups:
                     group["lr"] = lr_at(step)
                 x, xo = unpack(bits, device, inv)
-                target = torch.sigmoid(score.to(device) / args.sigmoid_scale)
-                pred = torch.sigmoid(model(x, xo) * (CP_SCALE / args.sigmoid_scale))
+                target = training_target(score.to(device), args.sigmoid_scale, result, args.wdl_weight)
+                pred = prediction(model, x, xo, args.sigmoid_scale)
                 loss = ((pred - target) ** 2).mean()
                 if not torch.isfinite(loss):
                     raise ValueError("non-finite training loss")
@@ -447,12 +500,12 @@ def main():
                 logged += 1
                 if step % args.log_every == 0:
                     print(f"epoch {epoch + 1} step {step:,}/{total_steps:,} loss {running / logged:.6f} "
-                          f"lr {lr_at(step):.2e} {seen / (time.time() - start):,.0f} pos/s", flush=True)
+                          f"lr {lr_at(step):.2e} {seen / max(awake_seconds() - start, 1e-9):,.0f} pos/s", flush=True)
                     running = 0.0
                     logged = 0
         if seen != sum(rows):
             raise ValueError("epoch did not visit every training record")
-        metrics = validate(model, val, args.sigmoid_scale, device, inv, args.val_chunk)
+        metrics = validate(model, val, args.sigmoid_scale, device, inv, args.val_chunk, args.wdl_weight)
         if not all(math.isfinite(value) for value in metrics.values()):
             raise ValueError("non-finite validation metrics")
         metrics.update(epoch=epoch + 1, step=step,
@@ -480,14 +533,17 @@ def main():
         atomic_bytes(args.out / f"{epoch_tag}.pt", checkpoint)
         atomic_bytes(args.out / f"{epoch_tag}.znnue", blob)
         provenance = {
-            "architecture": ("zenith-nnue-v1 768->256x2->1 CReLU" if args.king_buckets == 1
+            "architecture": ("zenith-nnue-v3 mirrored 16x768->512 pairwise, 8x512->16->32->1 QAT" if args.architecture == "v3"
+                             else "zenith-nnue-v1 768->256x2->1 CReLU" if args.king_buckets == 1
                              else "zenith-nnue-v2 4 king quadrants x 768->256x2->1 CReLU"),
             "network_sha256_last": hashlib.sha256(blob).hexdigest(),
             "network_sha256_best": hashlib.sha256(best_blob).hexdigest(),
             "best_epoch": best_epoch, "checkpoint_sha256": hashlib.sha256(checkpoint).hexdigest(),
             "contract": contract, "runtime_python": platform.python_version(),
-            "epoch_seconds": time.time() - start,
-            "training_seconds": time.monotonic() - training_started,
+            "epoch_seconds": awake_seconds() - start,
+            "training_seconds": awake_seconds() - training_started,
+            "training_wall_seconds": time.monotonic() - training_wall_started,
+            "time_budget_clock": "system-awake; excludes suspend on Windows",
             "args": {k: str(v) for k, v in vars(args).items()},
             "data_manifest": manifest, "history": history,
             "native_reader_stats": native.last_stats if native else None,
@@ -508,7 +564,7 @@ def main():
         atomic_json(args.out / "provenance.json", provenance)
         if args.stop_after_epochs is not None and epoch + 1 >= args.stop_after_epochs:
             break
-        if args.max_train_seconds is not None and time.monotonic() - training_started >= args.max_train_seconds:
+        if args.max_train_seconds is not None and awake_seconds() - training_started >= args.max_train_seconds:
             print("time budget reached; completed epoch checkpoint saved", flush=True)
             break
     print(f"done; best quantized val loss {best:.6f}; nets in {args.out}")

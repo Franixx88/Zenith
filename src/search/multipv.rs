@@ -5,7 +5,6 @@ impl Context<'_> {
     pub(super) fn search_multiple(
         &mut self,
         board: &Board,
-        history: u64,
         repeated: bool,
         mut result: SearchResult,
         on_info: &mut impl FnMut(SearchInfo),
@@ -45,6 +44,7 @@ impl Context<'_> {
             if self.should_stop(true) {
                 break;
             }
+            self.root_depth = usize::from(depth);
             let mut remaining = roots.clone();
             let mut lines = Vec::with_capacity(count);
             for rank in 0..count {
@@ -53,7 +53,11 @@ impl Context<'_> {
                     .variations
                     .get(rank)
                     .map_or(result.score, |line| line.score);
-                let mut window = if depth >= 4 { 35 } else { INFINITY };
+                let mut window = if depth >= 4 {
+                    self.search.parameters.aspiration_window
+                } else {
+                    INFINITY
+                };
                 let mut alpha = if window == INFINITY {
                     -INFINITY
                 } else {
@@ -65,9 +69,7 @@ impl Context<'_> {
                     guess + window
                 };
                 let score = loop {
-                    let Some(score) =
-                        self.negamax(board, i16::from(depth), 0, alpha, beta, history)
-                    else {
+                    let Some(score) = self.negamax(board, i16::from(depth), 0, alpha, beta) else {
                         break None;
                     };
                     if score <= alpha || score >= beta {

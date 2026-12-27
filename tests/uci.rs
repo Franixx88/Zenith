@@ -47,7 +47,21 @@ impl NeuralFiles {
         }
         p.output_weights[0] = 64;
         p.output_weights[nnue::HIDDEN] = -64;
-        let network = Network::new(p).unwrap();
+        let network = if buckets == 16 {
+            let mut p = nnue::v3::Parameters::default();
+            p.feature_bias.fill(128);
+            for (i, w) in p.feature_weights.iter_mut().enumerate() {
+                *w = (i % 7) as i16 - 3;
+            }
+            for head in &mut p.heads {
+                head.l1_weights[0] = 64;
+                head.l2_weights[0] = 64;
+                head.output_weights[0] = 64;
+            }
+            Network::new_v3(p).unwrap()
+        } else {
+            Network::new(p).unwrap()
+        };
         network.save(&model).unwrap();
         let mut bytes = network.to_bytes();
         bytes[64] ^= 1;
@@ -71,10 +85,21 @@ struct Engine {
 }
 
 impl Engine {
+    /// Protocol regressions must not depend on locally installed tables or
+    /// on the network a local build happened to embed.
     fn spawn() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zenith"))
-            // Protocol regressions must not depend on locally installed tables.
-            .env("ZENITH_SYZYGY_PATH", "<empty>")
+        Self::spawn_with_eval_file(Some("<empty>"))
+    }
+
+    /// `None` keeps the startup network the build chose.
+    fn spawn_with_eval_file(eval_file: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zenith"));
+        command.env("ZENITH_SYZYGY_PATH", "<empty>");
+        match eval_file {
+            Some(value) => command.env("ZENITH_EVALFILE", value),
+            None => command.env_remove("ZENITH_EVALFILE"),
+        };
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -505,6 +530,46 @@ fn multipv_protocol_reports_unique_lines_and_responds_to_stop() {
 }
 
 #[test]
+fn default_startup_plays_with_the_embedded_network_when_the_build_has_one() {
+    let embedded = !zenith::nnue::EMBEDDED_NAME.is_empty();
+    let mut engine = Engine::spawn_with_eval_file(None);
+    engine.handshake();
+    let expected = if embedded { "<internal>" } else { "<empty>" };
+    assert!(
+        engine
+            .transcript
+            .iter()
+            .any(|line| *line == format!("< option name EvalFile type string default {expected}")),
+        "{:?}",
+        engine.transcript
+    );
+    engine.send("setoption name Threads value 1");
+    engine.send("position startpos");
+    engine.send("go depth 2");
+    let completed = engine.wait_for("default search", |line| {
+        line.starts_with("info string search complete")
+    });
+    assert_eq!(
+        !completed.contains("nnue_evaluations 0"),
+        embedded,
+        "{completed}"
+    );
+    let _ = engine.bestmove();
+    engine.send("setoption name EvalFile value <internal>");
+    if embedded {
+        engine.wait_for("embedded NNUE status", |line| {
+            line.starts_with("info string evaluation NNUE")
+                && line.ends_with(&format!("<internal> {}", zenith::nnue::EMBEDDED_NAME))
+        });
+    } else {
+        engine.wait_for("missing embedded network", |line| {
+            line.starts_with("info string error: NNUE")
+        });
+    }
+    engine.quit();
+}
+
+#[test]
 fn nnue_file_loading_search_switches_and_hash_resets_are_atomic() {
     let files = NeuralFiles::new();
     let mut engine = Engine::spawn();
@@ -581,6 +646,7 @@ fn nnue_file_loading_search_switches_and_hash_resets_are_atomic() {
 fn nnue_smp_multipv_and_failed_load_during_search_remain_responsive() {
     check_neural_smp(1);
     check_neural_smp(4);
+    check_neural_smp(16);
 }
 
 fn check_neural_smp(buckets: usize) {
@@ -656,7 +722,7 @@ fn check_neural_smp(buckets: usize) {
         .iter()
         .position(|&word| word == "nnue_bucket_refreshes")
         .unwrap();
-    assert_eq!(words[count + 1].parse::<u64>().unwrap() > 0, buckets == 4);
+    assert_eq!(words[count + 1].parse::<u64>().unwrap() > 0, buckets > 1);
     let _ = engine.bestmove();
     engine.quit();
 }
