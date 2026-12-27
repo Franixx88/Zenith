@@ -1,4 +1,4 @@
 # Network embedded into zenith.exe at build time: a file name inside networks/.
 # ZENITH_NET=PATH overrides this choice. A new default network also needs an
 # exception in .gitignore, or a fresh clone builds without it.
-zenith-v1-1c7c79756c6e.znnue
+zenith-v3-722026ff1a6c.znnue

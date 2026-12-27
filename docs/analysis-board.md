@@ -9,7 +9,7 @@
 Параметры дописываются к команде:
 
 ```powershell
-.\start-analysis.cmd --net networks\zenith-v3-722026ff1a6c.znnue
+.\start-analysis.cmd --net networks\zenith-v1-1c7c79756c6e.znnue
 ```
 
 | Параметр | Что делает |
