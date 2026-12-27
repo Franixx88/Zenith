@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import io
 import http.client
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import secrets
+import shutil
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +24,7 @@ import chess
 import chess.engine
 import chess.pgn
 from process_guard import EngineJob
+from review import OPENINGS, Openings, final_score, judge, summary
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
@@ -30,10 +35,57 @@ OPTION_NAMES = ("Threads", "Hash", "MultiPV", "Null Move Pruning", "Selective Pr
                 "Search Enhancements", "Modern Search", "Singular Extensions", "SMP Voting",
                 "RFP Margin", "Futility Margin", "NMP Base Reduction", "LMR Divisor",
                 "SyzygyPath", "SyzygyProbeLimit", "SyzygyProbeDepth")
+ALWAYS_SAVED = {"Threads", "Hash", "MultiPV"}
+# Seconds of thinking: "think" per position on the board (0: no limit), "review" per position of a game.
+LIMITS = {"think": 30, "review": 0.5}
+LIMIT_RANGES = {"think": (0.1, 3600), "review": (0.1, 60)}
+REVIEW_LINES = 2    # the second line shows whether the best move was the only good one
+BROWSER_LEASE = 15  # seconds without a browser before the engine stops
+MATCH_QUIET = 180   # a match that has not written its log for this long is over
+NETWORK = re.compile(r"^evaluation (?:(classical)|NNUE .*EvalFile (?:<internal> )?(.+))$")
 
 
 class Conflict(ValueError):
     pass
+
+
+def match_running(directory):
+    """An engine match writes its Fastchess log after every few games."""
+    def touched(log):
+        try:
+            return log.stat().st_mtime
+        except OSError:
+            return 0
+    return any(time.time() - touched(log) < MATCH_QUIET for log in directory.glob("*/fastchess.log"))
+
+
+def private_copy(binary, directory, port):
+    """Windows locks a running program: play from a copy, so a build can replace the original."""
+    copied = directory / f"engine-{port}{binary.suffix}"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(binary, copied)
+        copied.chmod(0o755)
+        return copied
+    except OSError as error:
+        logging.warning("Running the engine in place: %s", error)
+        return binary
+
+
+@functools.cache
+def openings():
+    return Openings(OPENINGS)
+
+
+def checked_limits(supplied):
+    if not isinstance(supplied, dict) or not set(supplied) <= set(LIMITS):
+        raise ValueError("Некорректное время на размышление.")
+    for name, value in supplied.items():
+        low, high = LIMIT_RANGES[name]
+        if type(value) not in (int, float) or not math.isfinite(value) \
+                or not (low <= value <= high or (name == "think" and value == 0)):
+            raise ValueError(f"Время на размышление: от {str(low).replace('.', ',')} до {high} с.")
+    return dict(supplied)
 
 
 def checked_game(text: str, kind: str) -> chess.pgn.Game:
@@ -42,7 +94,10 @@ def checked_game(text: str, kind: str) -> chess.pgn.Game:
     if len(text.encode("utf-8")) > MAX_BODY:
         raise ValueError("Слишком большой файл; предел — 512 КБ.")
     if kind == "fen":
-        board = chess.Board(text.strip())
+        try:
+            board = chess.Board(text.strip())
+        except ValueError as error:
+            raise ValueError("Не удалось прочитать FEN: нужны расстановка, очередь хода, рокировки и счётчики.") from error
         if not board.is_valid():
             raise ValueError("Некорректная позиция: проверь королей, шах, пешки и рокировки.")
         game = chess.pgn.Game()
@@ -109,6 +164,13 @@ class Study:
             result.append(self.ids[id(node)])
             node = node.parent
         return [0, *reversed(result)]
+
+    def mainline(self):
+        node, result = self.game, [0]
+        while node.variations:
+            node = node.variations[0]
+            result.append(self.ids[id(node)])
+        return result
 
     def add_moves(self, tokens):
         if not isinstance(tokens, list) or not 1 <= len(tokens) <= 128:
@@ -185,9 +247,50 @@ class Study:
         return self.game.accept(exporter)
 
 
+class Batch:
+    """Collects the lines of one MultiPV depth; a partial or mixed set is never returned."""
+
+    def __init__(self, expected):
+        self.expected = expected
+        self.depth = None
+        self.lines = {}
+
+    def add(self, info, board):
+        rank = info.get("multipv", 1)
+        if "score" not in info or not 1 <= rank <= self.expected:
+            return None
+        depth = info.get("depth", 0)
+        if rank == 1:
+            self.lines, self.depth = {}, depth
+        elif self.depth != depth:
+            return None
+        white = info["score"].white()
+        line = {name: info[name] for name in ("depth", "seldepth", "nodes", "nps", "time", "tbhits") if name in info}
+        line.update(cp=white.score(), mate=white.mate(), pv=[],
+                    bound="lower" if info.get("lowerbound") else "upper" if info.get("upperbound") else None)
+        position = board.copy()
+        for move in info.get("pv", []):
+            if move not in position.legal_moves:
+                break
+            line["pv"].append({"uci": move.uci(), "san": position.san(move),
+                               "number": position.fullmove_number, "turn": "w" if position.turn else "b"})
+            position.push(move)
+        if not line["pv"]:
+            return None
+        self.lines[rank] = line
+        lines = [self.lines[index] for index in sorted(self.lines)]
+        if len({line["pv"][0]["uci"] for line in lines}) != self.expected:
+            return None
+        return copy.deepcopy(lines)
+
+
 class AnalysisSession:
-    def __init__(self, binary: Path, state_path: Path | None = None, start_engine=True):
+    def __init__(self, binary: Path, state_path: Path | None = None, start_engine=True, *,
+                 net: Path | None = None, background=True, matches: Path | None = None):
         self.binary = binary
+        self.net = net
+        self.background = background
+        self.matches = matches
         self.state_path = state_path
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
@@ -202,22 +305,37 @@ class AnalysisSession:
         self.last_seen = 0.0
         self.current_analysis = None
         self.analysis = {"status": "waiting", "pv": [], "nodes": 0}
-        self.pending_lines = {}
-        self.pending_depth = None
+        self.batch = None
         self.evaluations = {}
+        self.review = None          # {"line": node ids, "status": running / stopped / done, "opening": name}
+        self.review_results = {}    # node id -> score and lines
+        self.review_verdicts = {}   # node id -> label of the move that led there
+        self.review_search = None
+        self.review_sequence = 0
         self.options = {}
+        self.limits = LIMITS.copy()
+        self.saved_settings = {}
+        self.network = None
         self.settings = {"Threads": min(8, os.cpu_count() or 1), "Hash": 128}
         self.engine_name = "Zenith"
         self.engine_pid = None
         self.error = None
         self._restore()
+        # A match loses games on time when the board takes its processor: begin paused.
+        self.busy = matches is not None and match_running(matches)
+        self.held = self.busy and self.enabled
+        if self.held:
+            self.enabled = False
         self.worker = None
         self.watchdog = None
         if start_engine:
-            self.worker = threading.Thread(target=self._worker, name="zenith-uci-bridge", daemon=True)
-            self.watchdog = threading.Thread(target=self._watchdog, name="zenith-browser-lease", daemon=True)
-            self.worker.start()
-            self.watchdog.start()
+            self.start()
+
+    def start(self):
+        self.worker = threading.Thread(target=self._worker, name="zenith-uci-bridge", daemon=True)
+        self.watchdog = threading.Thread(target=self._watchdog, name="zenith-browser-lease", daemon=True)
+        self.worker.start()
+        self.watchdog.start()
 
     def _restore(self):
         if self.state_path is None or not self.state_path.exists():
@@ -233,9 +351,19 @@ class AnalysisSession:
                 node = self.study.node.variations[index]
                 self.study.current = self.study.ids[id(node)]
             # Untrusted saved options are checked against the real UCI schema later.
-            self.saved_settings = saved.get("settings", {})
+            settings = saved.get("settings", {})
+            if saved.get("version") != 2:
+                # Old files also stored the search defaults of the engine of that day.
+                settings = {name: value for name, value in settings.items()
+                            if name in ALWAYS_SAVED or name.startswith("Syzygy")}
+            self.saved_settings = settings
+            for name, value in saved.get("limits", {}).items():
+                try:
+                    self.limits.update(checked_limits({name: value}))
+                except ValueError:
+                    logging.warning("Ignoring the saved time %s", name)
             self.enabled = saved.get("enabled", True) if type(saved.get("enabled", True)) is bool else True
-        except (ValueError, KeyError, IndexError, TypeError, OSError) as error:
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError) as error:
             logging.warning("Cannot restore analysis session: %s", error)
             self.study = Study()
 
@@ -247,8 +375,12 @@ class AnalysisSession:
         while node.parent is not None:
             path.append(node.parent.variations.index(node))
             node = node.parent
-        payload = {"pgn": self.study.pgn(), "path": list(reversed(path)), "settings": self.settings,
-                   "enabled": self.enabled}
+        # Search parameters are saved only where the user changed them, so a newer engine brings its own.
+        settings = {name: value for name, value in self.settings.items() if name in ALWAYS_SAVED
+                    or value != self.options.get(name, {}).get("default")}
+        payload = {"version": 2, "pgn": self.study.pgn(), "path": list(reversed(path)),
+                   "settings": self.saved_settings | settings, "limits": self.limits,
+                   "enabled": self.enabled or self.held}
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.state_path.with_suffix(".tmp")
@@ -263,17 +395,51 @@ class AnalysisSession:
 
     def touch(self):
         with self.lock:
-            inactive = time.monotonic() - self.last_seen > 15
+            inactive = self._browser_gone()
             self.last_seen = time.monotonic()
             if inactive:
                 self.wake.set()
+
+    def _browser_gone(self):
+        return time.monotonic() - self.last_seen > BROWSER_LEASE
+
+    def adopt_options(self, options):
+        """The engine's UCI options and the settings saved for them, each checked on its own."""
+        with self.lock:
+            self.options = options
+            for name, value in self.saved_settings.items():
+                try:
+                    self.settings.update(self._parse_settings({name: value}))
+                except ValueError as error:
+                    logging.warning("Ignoring a saved engine setting: %s", error)
+            self.saved_settings = {}
+            for name, option in options.items():
+                self.settings.setdefault(name, option["default"])
+            self._notify()
+
+    def status_fields(self):
+        """What can change without a new position on the board."""
+        return {"revision": self.revision, "sequence": self.sequence, "analysis": copy.deepcopy(self.analysis),
+                "error": self.error, "options": copy.deepcopy(self.options), "settings": self.settings.copy(),
+                "limits": self.limits.copy(), "engine": self.engine_name, "network": self.network,
+                "busy": self.busy, "cpus": os.cpu_count()}
+
+    def review_state(self):
+        if self.review is None:
+            return None
+        line = self.review["line"]
+        moves = {node: self.review_verdicts[node] for node in line if node in self.review_verdicts}
+        scores = {node: {name: self.review_results[node].get(name) for name in ("cp", "mate", "winner")}
+                  for node in line if node in self.review_results}
+        return {**self.review, "done": len(scores), "total": len(line), "scores": scores, "moves": moves,
+                **summary(moves.values())}
 
     def snapshot(self):
         with self.lock:
             board = self.study.board()
             outcome = board.outcome(claim_draw=True)
             pieces = {chess.square_name(sq): piece.symbol() for sq, piece in board.piece_map().items()}
-            return {"revision": self.revision, "sequence": self.sequence, "token": self.token,
+            return {**self.status_fields(), "token": self.token,
                     "node": self.study.current, "fen": board.fen(en_passant="fen"), "pieces": pieces,
                     "turn": "w" if board.turn else "b", "check": board.is_check(),
                     "king": chess.square_name(board.king(board.turn)) if board.is_check() else None,
@@ -282,22 +448,60 @@ class AnalysisSession:
                     "result": outcome.result() if outcome else None,
                     "termination": outcome.termination.name if outcome else None,
                     "headers": dict(self.study.game.headers), "tree": self.study.tree(),
-                    "path": self.study.line(), "analysis": copy.deepcopy(self.analysis),
-                    "evaluations": copy.deepcopy(self.evaluations), "enabled": self.enabled,
-                    "settings": self.settings.copy(), "options": copy.deepcopy(self.options),
-                    "engine": self.engine_name, "error": self.error}
+                    "path": self.study.line(), "enabled": self.enabled, "review": self.review_state(),
+                    "evaluations": {node: {"cp": found["cp"], "mate": found["mate"]}
+                                    for node, found in self.evaluations.items()}}
 
     def _invalidate(self):
         self.revision += 1
         self.error = None
-        self.pending_lines = {}
-        self.pending_depth = None
+        self.batch = None
         self.analysis = copy.deepcopy(self.evaluations.get(self.study.current, {"pv": [], "nodes": 0}))
-        self.analysis["status"] = "starting" if self.enabled else "paused"
+        self.analysis["status"] = "review" if self._reviewing() else "starting" if self.enabled else "paused"
+        outcome = self.study.board().outcome(claim_draw=True)
+        if outcome is not None:  # known without the engine
+            self.analysis = {"status": "terminal", "pv": [], "nodes": 0,
+                             "cp": 0 if outcome.winner is None else None,
+                             "mate": None if outcome.winner is None else 0,
+                             "winner": None if outcome.winner is None else "w" if outcome.winner else "b"}
         if self.current_analysis is not None:
             self.current_analysis.stop()
         self.wake.set()
         self._notify()
+
+    def _reviewing(self):
+        return self.review is not None and self.review["status"] == "running"
+
+    def _touch_review(self):
+        self.review_sequence += 1
+
+    def _stop_review(self, status="stopped"):
+        if self._reviewing():
+            self.review["status"] = status
+            self._touch_review()
+        if self.review_search is not None:
+            self.review_search.stop()
+
+    def _forget_review(self):
+        self._stop_review()
+        self.review, self.review_results, self.review_verdicts = None, {}, {}
+        self._touch_review()
+
+    def _start_review(self, fresh):
+        line = self.study.mainline()
+        if len(line) < 2:
+            raise ValueError("Сначала сделай ходы или загрузи партию.")
+        self._stop_review()
+        if fresh:
+            self._forget_review()
+        boards = [self.study.game.board()]
+        for node in line[1:]:
+            board = boards[-1].copy(stack=False)
+            board.push(self.study.nodes[node].move)
+            boards.append(board)
+        waiting = any(node not in self.review_results for node in line)
+        self.review = {"line": line, "status": "running" if waiting else "done", "opening": openings().name(boards)}
+        self._touch_review()
 
     def _parse_settings(self, supplied):
         if not isinstance(supplied, dict) or len(supplied) > len(OPTION_NAMES):
@@ -335,7 +539,16 @@ class AnalysisSession:
             if action == "move":
                 self.study.add_moves([request.get("move")])
             elif action == "pv":
-                self.study.add_moves(request.get("moves"))
+                before = self.study.current
+                try:
+                    if "from" in request:
+                        if type(request["from"]) is not int:
+                            raise ValueError("Неизвестная позиция.")
+                        self.study.navigate(request["from"])
+                    self.study.add_moves(request.get("moves"))
+                except (ValueError, TypeError):
+                    self.study.current = before
+                    raise
             elif action == "navigate":
                 self.study.navigate(request.get("to"))
             elif action in {"fen", "pgn", "new"}:
@@ -344,22 +557,39 @@ class AnalysisSession:
                 if action == "pgn":
                     self.study.navigate("last")
                 self.evaluations.clear()
+                self._forget_review()
                 self.game_id += 1
             elif action == "promote":
                 if self.study.node.parent:
                     self.study.node.parent.promote_to_main(self.study.node)
                     self.study.tree_cache = None
                     self.study.sync_result()
+                    if self.review and self.review["line"] != self.study.mainline()[:len(self.review["line"])]:
+                        self._stop_review()  # another game now; positions in common stay reviewed
+                        self.review = None
+                        self._touch_review()
             elif action == "settings":
-                self.settings.update(self._parse_settings(request.get("settings")))
-                self.evaluations.clear()
+                if not {"settings", "limits"} & set(request):
+                    raise ValueError("Некорректные настройки.")
+                settings = self._parse_settings(request.get("settings", {}))
+                self.limits.update(checked_limits(request.get("limits", {})))
+                if any(self.settings.get(name) != value for name, value in settings.items()):
+                    self.settings.update(settings)
+                    self.evaluations.clear()
+            elif action == "review":
+                if type(request.get("run")) is not bool:
+                    raise ValueError("Требуется run=true/false.")
+                if request["run"]:
+                    self._start_review(fresh=request.get("fresh") is True)
+                else:
+                    self._stop_review()
             elif action == "clear":
                 self.evaluations.clear()
                 self.game_id += 1
             elif action == "analysis":
                 if type(request.get("enabled")) is not bool:
                     raise ValueError("Требуется enabled=true/false.")
-                self.enabled = request["enabled"]
+                self.enabled, self.held = request["enabled"], False
             else:
                 raise ValueError("Неизвестное действие.")
             self.last_seen = time.monotonic()
@@ -368,114 +598,162 @@ class AnalysisSession:
             return self.snapshot()
 
     def _watchdog(self):
+        checked = time.monotonic()
         while not self.closed.wait(1):
+            if self.matches is not None and time.monotonic() - checked > 10:
+                checked, busy = time.monotonic(), match_running(self.matches)
+                with self.lock:
+                    if busy != self.busy:
+                        self.busy = busy
+                        self._notify()
             with self.lock:
-                if self.current_analysis is not None and time.monotonic() - self.last_seen > 15:
+                if self.current_analysis is not None and self._browser_gone():
                     self.current_analysis.stop()
                     self.analysis["status"] = "waiting"
                     self._notify()
+
+    def _note_network(self, info):
+        if found := NETWORK.match(info.get("string", "")):
+            self.network = "классическая оценка" if found[1] else Path(found[2]).stem
 
     def _publish(self, info, board, revision, node):
         with self.lock:
             if revision != self.revision:
                 return
+            self._note_network(info)
             if info.get("string", "").startswith("search complete"):
                 self.analysis["status"] = "complete"
                 self._notify()
                 return
-            if "score" not in info:
+            if self.batch is None:
+                self.batch = Batch(min(self.settings.get("MultiPV", 1), board.legal_moves.count()))
+            lines = self.batch.add(info, board)
+            if lines is None:
                 return
-            rank = info.get("multipv", 1)
-            expected = min(self.settings.get("MultiPV", 1), board.legal_moves.count())
-            if not 1 <= rank <= expected:
-                return
-            depth = info.get("depth", 0)
-            if rank == 1:
-                self.pending_lines = {}
-                self.pending_depth = depth
-            elif self.pending_depth != depth:
-                return
-            update = {}
-            for name in ("depth", "seldepth", "nodes", "nps", "time", "tbhits"):
-                if name in info:
-                    update[name] = info[name]
-            if "score" in info:
-                white = info["score"].white()
-                update["cp"] = white.score()
-                update["mate"] = white.mate()
-                update["bound"] = "lower" if info.get("lowerbound") else "upper" if info.get("upperbound") else None
-            if "pv" in info:
-                position = board.copy()
-                pv = []
-                for move in info["pv"]:
-                    if move not in position.legal_moves:
-                        break
-                    pv.append({"uci": move.uci(), "san": position.san(move),
-                               "number": position.fullmove_number, "turn": "w" if position.turn else "b"})
-                    position.push(move)
-                update["pv"] = pv
-            update["status"] = "running"
-            update["node"] = node
-            if not update.get("pv"):
-                return
-            self.pending_lines[rank] = update
-            if len(self.pending_lines) != expected:
-                return
-            lines = [self.pending_lines[index] for index in range(1, expected + 1)]
-            if len({line["pv"][0]["uci"] for line in lines}) != expected:
-                return
-            self.analysis = {**lines[0], "variations": copy.deepcopy(lines)}
+            self.analysis = {**lines[0], "variations": lines, "status": "running", "node": node}
             self.evaluations[node] = copy.deepcopy(self.analysis)
             self._notify()
+
+    def review_step(self, engine):
+        """Look at one more position of the reviewed game; False when there is nothing to do now."""
+        with self.lock:
+            review = self.review
+            if self.closed.is_set() or not self._reviewing() or self._browser_gone():
+                return False
+            # From the end: the hash already knows what follows, so neighbouring scores agree better.
+            node = next(node for node in reversed(review["line"]) if node not in self.review_results)
+            board = self.study.nodes[node].board()
+        result = final_score(board, last=node == review["line"][-1])
+        if result is None:
+            lines = self._look(engine, review, board)
+            result = lines and {"cp": lines[0]["cp"], "mate": lines[0]["mate"], "lines": lines}
+        with self.lock:
+            if result is None or self.review is not review or not self._reviewing():
+                return False
+            self.review_results[node] = result
+            at = review["line"].index(node)
+            for child in review["line"][max(at, 1):at + 2]:
+                self._judge(child)
+            if "lines" in result and self.evaluations.get(node, {}).get("depth", 0) <= result["lines"][0].get("depth", 0):
+                self.evaluations[node] = {**result["lines"][0], "variations": result["lines"], "node": node}
+                if node == self.study.current:
+                    self.analysis = {**copy.deepcopy(self.evaluations[node]), "status": "review"}
+            if all(node in self.review_results for node in review["line"]):
+                review["status"] = "done"
+            self._touch_review()
+            self._notify()
+            return True
+
+    def _look(self, engine, review, board):
+        """The best lines of a position after the chosen time; None if the review was stopped."""
+        # A busy computer may not finish even one depth in a very short time: depth 2 always ends.
+        with self.lock:
+            limits = [chess.engine.Limit(time=self.limits["review"]), chess.engine.Limit(depth=2)]
+        for limit in limits:
+            with self.lock:
+                settings, game_id = self.settings.copy(), self.game_id
+            engine.configure({name: value for name, value in settings.items() if name != "MultiPV"})
+            count = REVIEW_LINES if "MultiPV" in engine.options else None
+            search = engine.analysis(board, limit=limit, multipv=count, game=game_id, info=chess.engine.INFO_ALL)
+            with self.lock:
+                self.review_search = search
+                if self.closed.is_set() or self.review is not review or not self._reviewing():
+                    search.stop()
+            batch, lines = Batch(min(count or 1, board.legal_moves.count())), None
+            try:
+                for info in search:
+                    self._note_network(info)
+                    lines = batch.add(info, board) or lines
+                search.wait()
+            finally:
+                with self.lock:
+                    self.review_search = None
+            with self.lock:
+                if self.closed.is_set() or self.review is not review or not self._reviewing():
+                    return None
+            if lines:
+                return lines
+        raise RuntimeError("движок не вернул оценку позиции")
+
+    def _judge(self, child):
+        """Label the move that led to this node once both of its positions are known."""
+        node = self.study.nodes[child]
+        before = self.review_results.get(self.study.ids[id(node.parent)])
+        after = self.review_results.get(child)
+        if after is None or not before or "lines" not in before:
+            return
+        board, best = node.parent.board(), before["lines"][0]
+        self.review_verdicts[child] = {
+            **judge(board, node.move, before["lines"], after, previous=node.parent.move, openings=openings()),
+            "turn": "w" if board.turn else "b",
+            "best": {"cp": best["cp"], "mate": best["mate"], "san": best["pv"][0]["san"],
+                     "moves": [move["uci"] for move in best["pv"][:12]]}}
 
     def _worker(self):
         engine = None
         job = None
         try:
             job = EngineJob()
-            engine = chess.engine.SimpleEngine.popen_uci(str(self.binary), timeout=10,
-                                                        cwd=str(ROOT), creationflags=0x08000000 if os.name == "nt" else 0)
+            # No console window; idle priority gives way to everything else on the computer.
+            flags = 0x08000000 | (0x40 if self.background else 0) if os.name == "nt" else 0
+            engine = chess.engine.SimpleEngine.popen_uci(str(self.binary), timeout=10, cwd=str(ROOT), creationflags=flags)
             self.engine_pid = engine.transport.get_pid()
             job.assign(self.engine_pid)
-            with self.lock:
-                self.engine_name = engine.id.get("name", "Zenith")
-                for name in OPTION_NAMES:
-                    if name in engine.options:
-                        option = engine.options[name]
-                        self.options[name] = {"type": option.type, "default": option.default,
-                                              "min": option.min, "max": option.max}
-                supplied = getattr(self, "saved_settings", {})
-                try:
-                    self.settings.update(self._parse_settings(supplied))
-                except ValueError:
-                    logging.warning("Ignoring invalid saved engine settings")
-                for name, option in self.options.items():
-                    self.settings.setdefault(name, option["default"])
-                self._notify()
+            if self.net is not None:
+                engine.configure({"EvalFile": str(self.net)})
+            self.engine_name = engine.id.get("name", "Zenith")
+            self.adopt_options({name: {"type": option.type, "default": option.default,
+                                       "min": option.min, "max": option.max}
+                                for name, option in engine.options.items() if name in OPTION_NAMES})
             self.wake.set()
             while not self.closed.is_set():
                 self.wake.wait()
                 self.wake.clear()
+                while self.review_step(engine):
+                    pass
                 with self.lock:
                     if self.closed.is_set():
                         break
-                    if not self.enabled or time.monotonic() - self.last_seen > 15:
+                    if self._browser_gone():
+                        continue
+                    if self._reviewing():
+                        self.wake.set()
+                        continue
+                    if not self.enabled:
+                        if self.analysis["status"] == "review":
+                            self.analysis["status"] = "paused"
+                            self._notify()
                         continue
                     revision, node, game_id = self.revision, self.study.current, self.game_id
                     board = self.study.board()
                     settings = self.settings.copy()
+                    limit = chess.engine.Limit(time=self.limits["think"]) if self.limits["think"] else None
                     if board.is_game_over(claim_draw=True):
-                        outcome = board.outcome(claim_draw=True)
-                        self.analysis = {"status": "terminal", "pv": [], "nodes": 0,
-                                         "cp": 0 if outcome.winner is None else None,
-                                         "mate": 0 if board.is_checkmate() else None,
-                                         "winner": "w" if outcome.winner else "b" if outcome.winner is not None else None}
-                        self._notify()
                         continue
                 # python-chess manages MultiPV via analysis(), not configure().
                 engine.configure({name: value for name, value in settings.items() if name != "MultiPV"})
                 count = settings.get("MultiPV", 1) if "MultiPV" in engine.options else None
-                analysis = engine.analysis(board, limit=None, multipv=count, game=game_id, info=chess.engine.INFO_ALL)
+                analysis = engine.analysis(board, limit=limit, multipv=count, game=game_id, info=chess.engine.INFO_ALL)
                 with self.lock:
                     self.current_analysis = analysis
                     if revision != self.revision or not self.enabled or self.closed.is_set():
@@ -505,8 +783,9 @@ class AnalysisSession:
     def close(self):
         self.closed.set()
         with self.lock:
-            if self.current_analysis is not None:
-                self.current_analysis.stop()
+            for search in (self.current_analysis, self.review_search):
+                if search is not None:
+                    search.stop()
             self.wake.set()
             self._notify()
         if self.worker:
@@ -517,7 +796,7 @@ class AnalysisSession:
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"  # on Windows reuse would let two servers share the port
 
     def __init__(self, port, session):
         self.session = session
@@ -625,7 +904,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(session.action(request))
         except Conflict as error:
             self._json({"error": str(error)}, 409)
-        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
+            self._json({"error": "Некорректный запрос."}, 400)
+        except ValueError as error:
             self._json({"error": str(error)}, 400)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
@@ -633,7 +914,7 @@ class Handler(BaseHTTPRequestHandler):
     def _events(self):
         session = self.server.session
         self._headers(200, "text/event-stream; charset=utf-8")
-        sequence = revision = -1
+        sequence = revision = reviewed = -1
         self.connection.settimeout(15)
         try:
             while not session.closed.is_set():
@@ -645,13 +926,12 @@ class Handler(BaseHTTPRequestHandler):
                     if next_revision != revision:
                         event, payload = "state", session.snapshot()
                     elif next_sequence != sequence:
-                        event, payload = "analysis", {"revision": session.revision,
-                            "sequence": session.sequence,
-                            "analysis": copy.deepcopy(session.analysis), "error": session.error,
-                            "options": copy.deepcopy(session.options), "settings": session.settings.copy(),
-                            "engine": session.engine_name}
+                        event, payload = "analysis", session.status_fields()
+                        if session.review_sequence != reviewed:
+                            payload["review"] = session.review_state()
                     else:
                         event = None
+                    reviewed = session.review_sequence
                 if event:
                     message = f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     self.wfile.write(message.encode())
@@ -665,41 +945,54 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+def already_running(port):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        connection.request("GET", "/api/health")
+        response = connection.getresponse()
+        health = json.loads(response.read())
+        return response.status == 200 and health.get("app") == "zenith-analysis" and health.get("api") == 1
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--engine", type=Path, default=ROOT / "target/release" / ("zenith.exe" if os.name == "nt" else "zenith"))
+    parser.add_argument("--net", type=Path, help="NNUE file (.znnue) instead of the network inside the engine")
+    parser.add_argument("--normal-priority", action="store_true",
+                        help="let the engine compete with other programs; an engine match may lose games on time")
     parser.add_argument("--open", action="store_true", help="open the board in the default browser")
-    parser.add_argument("--no-save", action="store_true")
+    parser.add_argument("--no-save", action="store_true", help="neither restore nor save the game and the settings")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
     if not args.engine.is_file():
         parser.error("Build the engine first: cargo build --release --bin zenith")
+    if args.net is not None and not args.net.is_file():
+        parser.error(f"no such network: {args.net}")
     url = f"http://127.0.0.1:{args.port}"
-    if args.open:
-        connection = http.client.HTTPConnection("127.0.0.1", args.port, timeout=1)
-        try:
-            connection.request("GET", "/api/health")
-            response = connection.getresponse()
-            health = json.loads(response.read())
-            if response.status == 200 and health.get("app") == "zenith-analysis" and health.get("api") == 1:
-                print(f"Already running: {url}", flush=True)
-                webbrowser.open(url)
-                return
-        except (OSError, ValueError):
-            pass
-        finally:
-            connection.close()
+    if already_running(args.port):
+        print(f"Already running: {url}", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        return
     logging.basicConfig(level=logging.WARNING)
-    session = AnalysisSession(args.engine.resolve(), None if args.no_save else ROOT / "runs/analysis/session.json")
+    runs = ROOT / "runs/analysis"
+    session = AnalysisSession(args.engine.resolve(), None if args.no_save else runs / "session.json", start_engine=False,
+                              net=args.net and args.net.resolve(), background=not args.normal_priority,
+                              matches=ROOT / "target/matches")
     try:
         server = Server(args.port, session)
     except OSError:
-        session.close()
-        raise
+        parser.exit(1, f"Port {args.port} is taken by another program; choose one with --port.\n")
+    session.binary = private_copy(session.binary, runs, args.port)
+    session.start()
     print(f"Zenith analysis board: {url}", flush=True)
-    print("Native UCI, 8 threads by default. Ctrl+C stops the server and engine.", flush=True)
+    print("Ctrl+C stops the server and the engine.", flush=True)
     if args.open:
         webbrowser.open(url)
     try:
